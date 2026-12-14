@@ -26,6 +26,8 @@ struct EeDispatcherTransfer final
 {
 };
 
+extern std::atomic<int32_t> g_ps2CuedEeTimerCount;
+
 enum class EeThreadStatus : uint8_t
 {
     Running,
@@ -292,7 +294,48 @@ public:
     void requestStop();
     void postEvent(EeEvent event);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
+    [[nodiscard]] bool checkpointDueFast(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
+    {
+        const uint64_t elapsed = static_cast<uint64_t>(cycles != 0u ? cycles : 1u) * m_cycleScale;
+        m_eeCycle += elapsed;
+        if (g_ps2CuedEeTimerCount.load(std::memory_order_relaxed) != 0)
+        {
+            return checkpointDueSlow(elapsed);
+        }
+        if (m_checkpointPending.load(std::memory_order_relaxed) |
+            m_stopRequested.load(std::memory_order_relaxed))
+        {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_relaxed);
+        if ((nextEventCycle != 0u && m_eeCycle >= nextEventCycle) || m_eeCycle >= m_sliceEndCycle)
+        {
+            return checkpointDueSlow(0u);
+        }
+        return false;
+    }
     void accountCycles(uint32_t cycles) noexcept;
+    [[nodiscard]] bool dispatchHistogramEnabled() const noexcept { return m_dispatchHistogramEnabled; }
+    [[nodiscard]] bool hasPendingCheckpoint() const noexcept
+    {
+        return (m_checkpointPending.load(std::memory_order_relaxed) |
+                m_stopRequested.load(std::memory_order_relaxed)) ||
+               m_rescheduleRequested ||
+               m_pendingEeTimerInterrupts != 0u;
+    }
+    [[nodiscard]] bool canContinueInlineChain() const noexcept
+    {
+        return !m_dispatchHistogramEnabled &&
+               m_pendingEventCount.load(std::memory_order_relaxed) == 0u &&
+               !m_rescheduleRequested &&
+               m_pendingEeTimerInterrupts == 0u &&
+               m_pendingInvocations.empty() &&
+               m_currentThreadId == m_dispatchedThreadId &&
+               m_dispatchedThreadId != 0;
+    }
+    uint32_t &branchStatsBatch() noexcept { return m_branchStatsBatch; }
+    uint32_t &chkptStatsBatch() noexcept { return m_chkptStatsBatch; }
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -453,6 +496,7 @@ private:
     bool pacingWaitUntil(std::unique_lock<std::mutex> &lock, std::chrono::steady_clock::time_point deadline,
                          Predicate predicate);
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
+    [[nodiscard]] bool checkpointDueSlow(uint64_t timerElapsed) noexcept;
     void renewTimeSlice();
     void copyMainContextToRuntime();
 
@@ -506,6 +550,10 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+    uint64_t m_cycleScale = 1ull;
+    uint32_t m_branchStatsBatch = 0u;
+    uint32_t m_chkptStatsBatch = 0u;
+    bool m_dispatchHistogramEnabled = false;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};

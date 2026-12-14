@@ -766,6 +766,7 @@ std::atomic<bool> g_gsFrontendTiming{false};
 // chain per 16x16 tile, so without a separate counter they are invisible.
 std::atomic<uint64_t> g_gsUploadNativeNanos{0};
 std::atomic<uint64_t> g_gsUploadNativeCount{0};
+std::atomic<uint64_t> g_gsFrontendCulledZero{0};
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
@@ -1728,10 +1729,87 @@ void GS::vertexKick(bool drawing)
 
     if (drawing && m_backend)
     {
-        GSPrimitiveBatch batch = buildDrawBatch(needed);
-        updatePreferredDisplaySourceForDraw(batch);
-        m_backend->Submit(batch);
-        recordDrawDebugEventUnlocked(needed);
+        bool culled = false;
+        if (m_debugHistoryPaused)
+        {
+            const GSContext &ctx = m_ctx[m_prim.ctxt ? 1 : 0];
+            if (ctx.scissor.x0 > ctx.scissor.x1 || ctx.scissor.y0 > ctx.scissor.y1)
+            {
+                culled = true;
+            }
+            else if (needed == 3)
+            {
+                const GSVertex &v0 = m_vtxQueue[0];
+                const GSVertex &v1 = m_vtxQueue[1];
+                const GSVertex &v2 = m_vtxQueue[2];
+                if ((v0.x == v1.x && v0.y == v1.y) ||
+                    (v1.x == v2.x && v1.y == v2.y) ||
+                    (v0.x == v2.x && v0.y == v2.y))
+                {
+                    culled = true;
+                }
+                else if (std::isfinite(v0.x) && std::isfinite(v0.y) &&
+                         std::isfinite(v1.x) && std::isfinite(v1.y) &&
+                         std::isfinite(v2.x) && std::isfinite(v2.y))
+                {
+                    const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+                    const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+                    const float minX = std::min({v0.x, v1.x, v2.x}) - ofx;
+                    const float maxX = std::max({v0.x, v1.x, v2.x}) - ofx;
+                    const float minY = std::min({v0.y, v1.y, v2.y}) - ofy;
+                    const float maxY = std::max({v0.y, v1.y, v2.y}) - ofy;
+                    if (maxX < static_cast<float>(ctx.scissor.x0) ||
+                        minX > static_cast<float>(ctx.scissor.x1) + 1.0f ||
+                        maxY < static_cast<float>(ctx.scissor.y0) ||
+                        minY > static_cast<float>(ctx.scissor.y1) + 1.0f)
+                    {
+                        culled = true;
+                    }
+                }
+            }
+            else if (m_prim.type == GS_PRIM_SPRITE && needed == 2)
+            {
+                const GSVertex &v0 = m_vtxQueue[0];
+                const GSVertex &v1 = m_vtxQueue[1];
+                const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+                const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+                const float x0 = v0.x - ofx;
+                const float y0 = v0.y - ofy;
+                const float x1 = v1.x - ofx;
+                const float y1 = v1.y - ofy;
+                if (std::isfinite(x0) && std::isfinite(y0) && std::isfinite(x1) && std::isfinite(y1))
+                {
+                    const float minX = std::min(x0, x1);
+                    const float maxX = std::max(x0, x1);
+                    const float minY = std::min(y0, y1);
+                    const float maxY = std::max(y0, y1);
+                    if (minX == maxX || minY == maxY ||
+                        maxX <= static_cast<float>(ctx.scissor.x0) ||
+                        minX >= static_cast<float>(ctx.scissor.x1 + 1u) ||
+                        maxY <= static_cast<float>(ctx.scissor.y0) ||
+                        minY >= static_cast<float>(ctx.scissor.y1 + 1u))
+                    {
+                        culled = true;
+                    }
+                }
+            }
+        }
+        if (culled)
+        {
+            if (g_gsFrontendTiming.load(std::memory_order_relaxed))
+            {
+                static thread_local uint32_t s_cullBatch = 0u;
+                if ((++s_cullBatch & 63u) == 0u)
+                    g_gsFrontendCulledZero.fetch_add(64u, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            GSPrimitiveBatch batch = buildDrawBatch(needed);
+            updatePreferredDisplaySourceForDraw(batch);
+            m_backend->Submit(batch);
+            recordDrawDebugEventUnlocked(needed);
+        }
     }
 
     switch (m_prim.type)

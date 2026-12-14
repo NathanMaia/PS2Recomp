@@ -470,6 +470,7 @@ set(PS2X_VU_PROGRAM_PROFILES "" CACHE STRING "Local VU1 program profile director
 set(PS2X_VU_PROGRAM_SHARDS "8" CACHE STRING "Number of compilation units for compiled VU1 routines")
 set(PS2X_VU_PROGRAM_MAX_PAIRS "256" CACHE STRING
     "Pairs of a compiled VU1 routine built as one function; longer routines are split, as optimizers slow down sharply on long functions")
+option(PS2X_VU_FAST_MODE "Enable dead FMAC flag elimination and block-end XGKICK sync for compiled VU1 routines" ON)
 if(PS2X_VU_PROGRAM_PROFILES)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     if(NOT PS2X_VU_PROGRAM_SHARDS MATCHES "^[1-9][0-9]*$")
@@ -489,11 +490,16 @@ if(PS2X_VU_PROGRAM_PROFILES)
     foreach(PROFILE ${PS2X_VU_PROGRAM_PROFILES})
         list(APPEND PS2X_VU_PROGRAM_LISTS "${PROFILE}/entries.txt")
     endforeach()
+    set(PS2X_VU_PROGRAM_EXTRA_ARGS)
+    if(PS2X_VU_FAST_MODE)
+        list(APPEND PS2X_VU_PROGRAM_EXTRA_ARGS --dead-flags --block-sync-kick)
+    endif()
     add_custom_command(
         OUTPUT "${PS2X_VU_PROGRAM_INCLUDE}" "${PS2X_VU_PROGRAM_EXTERN_INCLUDE}" ${PS2X_VU_PROGRAM_SOURCES}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py"
                 --output "${PS2X_VU_PROGRAM_INCLUDE}" --shards ${PS2X_VU_PROGRAM_SHARDS}
                 --max-routine-pairs ${PS2X_VU_PROGRAM_MAX_PAIRS}
+                ${PS2X_VU_PROGRAM_EXTRA_ARGS}
                 ${PS2X_VU_PROGRAM_PROFILES}
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../tools/compile_vu_programs.py" ${PS2X_VU_PROGRAM_LISTS}
         VERBATIM)
