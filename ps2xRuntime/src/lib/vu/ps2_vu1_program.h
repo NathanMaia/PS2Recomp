@@ -1225,8 +1225,15 @@ PS2_VU_FORCE_INLINE void Frame::upper(float *value)
 #if PS2_VU_PROGRAM_SSE
         if constexpr (SkipFlags)
         {
-            if (fastUpper<Upper, false>(value))
-                return;
+            if (!fastUpper<Upper, false>(value))
+            {
+                // The block reserved no flag slots for this result: keep the exact value
+                // and drop the flags it would publish.
+                Run::PendingFlags discarded;
+                m_run.exactUpper(Upper, m_cycle, &discarded);
+                std::memcpy(value, m_run.m_upper.value, sizeof(m_run.m_upper.value));
+            }
+            return;
         }
         else
 #endif
