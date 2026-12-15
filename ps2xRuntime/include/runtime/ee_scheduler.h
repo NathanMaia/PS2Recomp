@@ -391,6 +391,10 @@ public:
     void dispatchIrq(bool dmac, uint32_t cause);
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
+    [[nodiscard]] uint64_t currentPresentTick() const noexcept;
+    [[nodiscard]] std::chrono::steady_clock::time_point lastPresentTickHostTime() const noexcept;
+    bool waitForPresentTick(uint64_t afterTick, std::chrono::microseconds timeout);
+    void nudgeVBlankPhase(std::chrono::nanoseconds delta) noexcept;
     // EE cycles charged so far. Executor only.
     [[nodiscard]] uint64_t eeCycle() const noexcept { return m_eeCycle; }
     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
@@ -499,6 +503,8 @@ private:
     [[nodiscard]] bool checkpointDueSlow(uint64_t timerElapsed) noexcept;
     void renewTimeSlice();
     void copyMainContextToRuntime();
+    void publishPresentTick(uint64_t tick) noexcept;
+    void flushPendingPresentTick() noexcept;
 
     PS2Runtime &m_runtime;
     uint8_t *m_rdram = nullptr;
@@ -589,6 +595,13 @@ private:
     uint64_t m_eventSequence = 0;
     uint64_t m_invocationSequence = 0;
     uint64_t m_vsyncTick = 0;
+    std::atomic<uint64_t> m_presentTick{0};
+    std::atomic<int64_t> m_lastPresentTickHostNanos{0};
+    std::atomic<int64_t> m_vblankPhaseNudgeNanos{0};
+    uint64_t m_pendingPresentTick = 0;
+    bool m_vblankStartNeedsGuestTurn = false;
+    mutable std::mutex m_presentMutex;
+    std::condition_variable m_presentCv;
     uint32_t m_vsyncFlagAddress = 0;
     uint32_t m_vsyncTickAddress = 0;
     uint32_t m_gsVSyncCallback = 0;

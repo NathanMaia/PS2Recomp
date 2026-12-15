@@ -324,6 +324,15 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_eventSequence = 0;
     m_invocationSequence = 0;
     m_vsyncTick = 0;
+    m_pendingPresentTick = 0;
+    m_vblankStartNeedsGuestTurn = false;
+    m_vblankPhaseNudgeNanos.store(0, std::memory_order_release);
+    m_lastPresentTickHostNanos.store(0, std::memory_order_release);
+    {
+        std::lock_guard presentLock(m_presentMutex);
+        m_presentTick.store(0u, std::memory_order_release);
+    }
+    m_presentCv.notify_all();
     g_vblankPacingTrace = {};
     m_vsyncFlagAddress = 0;
     m_vsyncTickAddress = 0;
@@ -377,6 +386,8 @@ void EeScheduler::run()
             GuestThread *next = selectReady();
             if (!next && m_pendingInvocations.empty())
             {
+                m_vblankStartNeedsGuestTurn = false;
+                flushPendingPresentTick();
                 // About to sleep: nothing after this would service a pending
                 // snapshot request until the guest runs again.
                 publishSnapshotNow();
@@ -429,6 +440,7 @@ void EeScheduler::run()
         // middle of a function the fiber is already executing.
         if (running->inGuestCall)
         {
+            const bool wasNormalGuestTurn = running->invocations.empty();
             g_eeRunLoopResumeCount.fetch_add(1u, std::memory_order_relaxed);
             enterGuest(*running);
             if (m_fiberException)
@@ -436,8 +448,17 @@ void EeScheduler::run()
                 std::exception_ptr escaped;
                 std::swap(escaped, m_fiberException);
                 m_running.store(false, std::memory_order_release);
+                {
+                    std::lock_guard presentLock(m_presentMutex);
+                }
+                m_presentCv.notify_all();
                 publishSnapshotNow();
                 std::rethrow_exception(escaped);
+            }
+            if (wasNormalGuestTurn)
+            {
+                m_vblankStartNeedsGuestTurn = false;
+                flushPendingPresentTick();
             }
             continue;
         }
@@ -591,6 +612,7 @@ void EeScheduler::run()
             continue;
         }
 
+        const bool wasNormalGuestTurn = running->invocations.empty();
         m_pendingFunction = function;
         m_pendingContext = &context;
         m_pendingInsideInterrupt =
@@ -602,13 +624,26 @@ void EeScheduler::run()
             std::exception_ptr escaped;
             std::swap(escaped, m_fiberException);
             m_running.store(false, std::memory_order_release);
+            {
+                std::lock_guard presentLock(m_presentMutex);
+            }
+            m_presentCv.notify_all();
             publishSnapshotNow();
             std::rethrow_exception(escaped);
+        }
+        if (wasNormalGuestTurn)
+        {
+            m_vblankStartNeedsGuestTurn = false;
+            flushPendingPresentTick();
         }
     }
 
     m_guestExecuting.store(false, std::memory_order_release);
     m_running.store(false, std::memory_order_release);
+    {
+        std::lock_guard presentLock(m_presentMutex);
+    }
+    m_presentCv.notify_all();
     copyMainContextToRuntime();
     publishSnapshot();
 }
@@ -618,6 +653,10 @@ void EeScheduler::requestStop()
     m_stopRequested.store(true, std::memory_order_release);
     m_checkpointPending.store(true, std::memory_order_release);
     m_eventCv.notify_all();
+    {
+        std::lock_guard presentLock(m_presentMutex);
+    }
+    m_presentCv.notify_all();
 }
 
 namespace
@@ -1874,6 +1913,56 @@ uint64_t EeScheduler::currentVSyncTick() const noexcept
     return m_runtime.memory().gs().vsyncTick.load(std::memory_order_acquire);
 }
 
+uint64_t EeScheduler::currentPresentTick() const noexcept
+{
+    return m_presentTick.load(std::memory_order_acquire);
+}
+
+std::chrono::steady_clock::time_point EeScheduler::lastPresentTickHostTime() const noexcept
+{
+    const int64_t nanos = m_lastPresentTickHostNanos.load(std::memory_order_acquire);
+    if (nanos == 0)
+    {
+        return {};
+    }
+    return std::chrono::steady_clock::time_point(std::chrono::nanoseconds(nanos));
+}
+
+bool EeScheduler::waitForPresentTick(uint64_t afterTick, std::chrono::microseconds timeout)
+{
+    std::unique_lock lock(m_presentMutex);
+    return m_presentCv.wait_for(lock, timeout, [this, afterTick]()
+                                { return m_presentTick.load(std::memory_order_acquire) != afterTick ||
+                                         m_stopRequested.load(std::memory_order_acquire); });
+}
+
+void EeScheduler::nudgeVBlankPhase(std::chrono::nanoseconds delta) noexcept
+{
+    m_vblankPhaseNudgeNanos.store(delta.count(), std::memory_order_release);
+}
+
+void EeScheduler::publishPresentTick(uint64_t tick) noexcept
+{
+    const auto nowNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    m_lastPresentTickHostNanos.store(nowNanos, std::memory_order_release);
+    {
+        std::lock_guard lock(m_presentMutex);
+        m_presentTick.store(tick, std::memory_order_release);
+    }
+    m_presentCv.notify_all();
+}
+
+void EeScheduler::flushPendingPresentTick() noexcept
+{
+    if (m_pendingPresentTick > m_presentTick.load(std::memory_order_relaxed) &&
+        !m_vblankStartNeedsGuestTurn)
+    {
+        publishPresentTick(m_pendingPresentTick);
+    }
+}
+
 uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp)
 {
     assertExecutor();
@@ -2670,12 +2759,17 @@ void EeScheduler::processDueDeadlines()
                 // Both children belong to this same host VBlank boundary.
                 const auto now = pacingNow();
                 const auto boundary = ee_host_pacing::vblankBoundary(scheduled.hostDeadline, now, kVBlankPeriod);
+                const int64_t nudgeNanos = m_vblankPhaseNudgeNanos.exchange(0, std::memory_order_acq_rel);
+                const auto phaseNudge =
+                    (nudgeNanos != 0 && hostSpeed() == 1.0 && !hostPaused())
+                        ? std::chrono::nanoseconds(nudgeNanos)
+                        : std::chrono::nanoseconds::zero();
                 traceVBlankPacing(m_vsyncTick + 1u, scheduled.deadlineCycle, now, boundary);
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                               boundary.host + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 scheduleEvent(scheduled.deadlineCycle + kVBlankPeriodCycles,
-                              boundary.host + kVBlankPeriod,
+                              boundary.host + kVBlankPeriod + phaseNudge,
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2692,6 +2786,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankStart:
         ++m_vsyncTick;
+        m_vblankStartNeedsGuestTurn = true;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         if ((m_vsyncTick & 1u) != 0u)
         {
@@ -2732,6 +2827,14 @@ void EeScheduler::processEvent(const EeEvent &event)
         break;
     case EeEventType::VBlankEnd:
         dispatchIrq(false, 3u);
+        {
+            const uint64_t tick = event.value != 0u ? event.value : m_vsyncTick;
+            m_pendingPresentTick = tick;
+            if (!m_running.load(std::memory_order_relaxed) || !m_vblankStartNeedsGuestTurn)
+            {
+                publishPresentTick(tick);
+            }
+        }
         break;
     case EeEventType::Dmac:
         break;
