@@ -434,7 +434,9 @@ def compute_dead_flags(routines):
     Returns (status_set, block_dead_fmacs, block_flag_writes) keyed by id(routine).
     If a routine (or a callee it reaches) touches Status, all FMAC flags stay live.
     Otherwise backward liveness tracks the minimum pair distance to a MAC reader;
-    any FMAC at distance >= 4 pairs kills earlier MAC flag writes.
+    any FMAC at distance >= 4 pairs kills earlier MAC flag writes. The flags a program
+    leaves behind stay live, as they do where a routine is left: the next program starts
+    from the state the interpreter would have kept.
     """
     entry_has_status = {}
     entry_live_in = {}
@@ -469,11 +471,11 @@ def compute_dead_flags(routines):
                     if kind in ("fall", "goto", "cond"):
                         ks = [block_in[s] for s in successors(term) if s in block_in]
                         k = min(ks) if ks else None
-                    elif kind == "leave":
+                    elif kind in ("leave", "end", "end-branch"):
                         k = 0
                     elif kind in ("call", "jump"):
                         if term[2]:
-                            k = None
+                            k = 0
                         elif term[1] is None:
                             k = 0
                         else:
@@ -528,11 +530,11 @@ def compute_dead_flags(routines):
                 if kind in ("fall", "goto", "cond"):
                     ks = [block_in[s] for s in successors(term) if s in block_in]
                     k = min(ks) if ks else None
-                elif kind == "leave":
+                elif kind in ("leave", "end", "end-branch"):
                     k = 0
                 elif kind in ("call", "jump"):
                     if term[2]:
-                        k = None
+                        k = 0
                     elif term[1] is None:
                         k = 0
                     else:
@@ -559,11 +561,11 @@ def compute_dead_flags(routines):
             if kind in ("fall", "goto", "cond"):
                 ks = [block_in[s] for s in successors(term) if s in block_in]
                 k = min(ks) if ks else None
-            elif kind == "leave":
+            elif kind in ("leave", "end", "end-branch"):
                 k = 0
             elif kind in ("call", "jump"):
                 if term[2]:
-                    k = None
+                    k = 0
                 elif term[1] is None:
                     k = 0
                 else:
