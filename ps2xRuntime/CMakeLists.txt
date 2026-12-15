@@ -517,6 +517,19 @@ if(PS2X_VU_PROGRAM_PROFILES)
     endif()
 endif()
 
+# The VU engines and the compiled VU1 routines reproduce the arithmetic of the
+# hardware bit for bit. /fp:fast, which Release builds use for the rest of the
+# runtime, drops signed zeros from MAX/MINI and lets /arch:AVX2 fuse MADD into a
+# single rounding, so these sources keep the exact IEEE results.
+if(MSVC)
+    set_source_files_properties(
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ps2_runtime.dir/Unity/unity_vu1_cxx.cxx"
+        src/lib/vu/ps2_vu1_program.cpp
+        ${PS2X_VU_PROGRAM_SOURCES}
+        ${PS2X_VU_AOT_SOURCES}
+        PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2_RUNTIME_LOGS=1

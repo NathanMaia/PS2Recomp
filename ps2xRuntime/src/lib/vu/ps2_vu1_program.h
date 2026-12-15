@@ -406,13 +406,15 @@ PS2_VU_FORCE_INLINE __m128 normalizeOperands(__m128 value)
 }
 
 // Rounds like the interpreter's acc + fs * ft, which GCC and Clang fuse by
-// default wherever FMA is available. AArch64 only gets here in tests.
+// default wherever FMA is available and MSVC fuses under /fp:fast with AVX2
+// (the VU sources build with /fp:precise, which does not). AArch64 only gets
+// here in tests.
 template <bool Subtract>
 PS2_VU_FORCE_INLINE __m128 productSum(__m128 acc, __m128 left, __m128 right)
 {
 #if defined(__aarch64__)
     return Subtract ? vfmsq_f32(acc, left, right) : vfmaq_f32(acc, left, right);
-#elif defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__))
+#elif defined(__FMA__) || (defined(_MSC_VER) && defined(__AVX2__) && defined(_M_FP_FAST))
     return Subtract ? _mm_fnmadd_ps(left, right, acc) : _mm_fmadd_ps(left, right, acc);
 #else
     const __m128 product = _mm_mul_ps(left, right);
