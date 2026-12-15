@@ -2526,6 +2526,9 @@ void PS2Runtime::run()
     const auto kernelTraceInterval = std::chrono::milliseconds(kernelTraceEnv ? std::max(0, std::atoi(kernelTraceEnv)) : 0);
     auto nextKernelTrace = std::chrono::steady_clock::now() + kernelTraceInterval;
     uint64_t tick = 0;
+    uint64_t lastPresentTick = std::numeric_limits<uint64_t>::max();
+    std::chrono::steady_clock::time_point lastPresentEnd{};
+    int consecutiveVsync60Presents = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         if (kernelTraceInterval.count() > 0 && std::chrono::steady_clock::now() >= nextKernelTrace)
@@ -2580,14 +2583,59 @@ void PS2Runtime::run()
         ps2PadSetGuestFrame(eeScheduler().currentVSyncTick());
         if (m_framePump)
         {
-            static uint64_t s_lastNativeTick = std::numeric_limits<uint64_t>::max();
-            const uint64_t currentTick = eeScheduler().currentVSyncTick();
-            const bool newFrame = currentTick != s_lastNativeTick;
+            const uint64_t currentTick = eeScheduler().currentPresentTick();
+            const bool newFrame = currentTick != lastPresentTick;
             if (newFrame)
             {
+                const auto presentStart = std::chrono::steady_clock::now();
                 if (!presentHostFrame(*this, [&] { gs().latchHostPresentationFrame(); }))
                     break;
-                s_lastNativeTick = currentTick;
+                const auto presentEnd = std::chrono::steady_clock::now();
+                lastPresentTick = currentTick;
+
+                if (lastPresentEnd != std::chrono::steady_clock::time_point{})
+                {
+                    const auto dt = presentEnd - lastPresentEnd;
+                    const auto presentElapsed = presentEnd - presentStart;
+                    if (dt >= std::chrono::microseconds(15500) &&
+                        dt <= std::chrono::microseconds(17800) &&
+                        presentElapsed >= std::chrono::microseconds(9000))
+                    {
+                        if (consecutiveVsync60Presents < 4)
+                        {
+                            ++consecutiveVsync60Presents;
+                        }
+                        if (consecutiveVsync60Presents >= 4)
+                        {
+                            const auto lastTickHost = eeScheduler().lastPresentTickHostTime();
+                            if (lastTickHost != std::chrono::steady_clock::time_point{})
+                            {
+                                const auto targetTick = presentEnd + std::chrono::microseconds(1000);
+                                auto err = targetTick - lastTickHost;
+                                const auto halfDt = dt / 2;
+                                while (err > halfDt)
+                                {
+                                    err -= dt;
+                                }
+                                while (err < -halfDt)
+                                {
+                                    err += dt;
+                                }
+                                if (std::abs(err.count()) > 50'000)
+                                {
+                                    constexpr std::chrono::nanoseconds kMaxNudge = std::chrono::microseconds(250);
+                                    const auto nudge = std::clamp(err / 4, -kMaxNudge, kMaxNudge);
+                                    eeScheduler().nudgeVBlankPhase(nudge);
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        consecutiveVsync60Presents = 0;
+                    }
+                }
+                lastPresentEnd = presentEnd;
             }
             else
             {
@@ -2605,7 +2653,7 @@ void PS2Runtime::run()
                     const int parsed = value ? std::atoi(value) : 0;
                     return parsed > 0 ? parsed : 1000;
                 }();
-                std::this_thread::sleep_for(std::chrono::microseconds(idleMicros));
+                eeScheduler().waitForPresentTick(lastPresentTick, std::chrono::microseconds(idleMicros));
             }
             if (!m_framePump(m_framePumpUserData))
             {
