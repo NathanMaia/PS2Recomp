@@ -66,6 +66,15 @@ void forgetRoutines()
     g_epoch.fetch_add(1u, std::memory_order_relaxed);
 }
 
+bool compiledWithBlockSyncKick()
+{
+#ifdef PS2X_VU_BLOCK_SYNC_KICK
+    return true;
+#else
+    return false;
+#endif
+}
+
 Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
 {
     // Microcode changes far less often than routines are entered, so each

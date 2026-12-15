@@ -509,6 +509,10 @@ if(PS2X_VU_PROGRAM_PROFILES)
     target_sources(ps2_runtime PRIVATE ${PS2X_VU_PROGRAM_SOURCES})
     set_source_files_properties(src/lib/vu/ps2_vu1_program.cpp PROPERTIES COMPILE_DEFINITIONS
         "PS2X_VU_PROGRAM_INCLUDE=\"${PS2X_VU_PROGRAM_INCLUDE}\";PS2X_VU_PROGRAM_EXTERN_INCLUDE=\"${PS2X_VU_PROGRAM_EXTERN_INCLUDE}\"")
+    if(PS2X_VU_FAST_MODE)
+        set_property(SOURCE src/lib/vu/ps2_vu1_program.cpp APPEND PROPERTY
+            COMPILE_DEFINITIONS PS2X_VU_BLOCK_SYNC_KICK=1)
+    endif()
     set_source_files_properties(${PS2X_VU_PROGRAM_SOURCES} PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION ON
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu")

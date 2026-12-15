@@ -162,7 +162,12 @@ namespace
 
     bool same(Side &native, Side &oracle)
     {
-        return std::memcmp(&native.vu.state(), &oracle.vu.state(), sizeof(VU1State)) == 0 &&
+        // A routine built with --block-sync-kick may end a transfer's wait on
+        // another cycle; every other part of the state has to agree.
+        VU1State compiled = native.vu.state();
+        if (ps2_vu_program::compiledWithBlockSyncKick())
+            compiled.cycles = oracle.vu.state().cycles;
+        return std::memcmp(&compiled, &oracle.vu.state(), sizeof(VU1State)) == 0 &&
                std::memcmp(native.mem.getVU1Data(), oracle.mem.getVU1Data(), PS2_VU1_DATA_SIZE) == 0 &&
                native.packets == oracle.packets;
     }
@@ -269,6 +274,9 @@ namespace
             return;
         if (require)
             t.IsTrue(native.vu.compiledPairsExecuted() != 0u, describe(entry, kWideBudget, oracle) + ": ran compiled");
+        // The budgets below count cycles, which then differ from the first block on.
+        if (ps2_vu_program::compiledWithBlockSyncKick() && native.cycles() != end)
+            return;
         const VU1State finalState = oracle.vu.state();
         const std::vector<uint8_t> finalData(oracle.mem.getVU1Data(), oracle.mem.getVU1Data() + PS2_VU1_DATA_SIZE);
         const auto finalPackets = oracle.packets;

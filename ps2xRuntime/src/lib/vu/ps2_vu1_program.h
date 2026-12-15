@@ -63,6 +63,11 @@ struct Entry
 // cycle budget does not end one part-way in ordinary use.
 inline constexpr uint64_t kMinimumBudget = 4096u;
 
+// True when the routines were generated with --block-sync-kick: an XGKICK
+// transfer then syncs at the end of a block, so a routine can report another
+// cycle count than the interpreter for the same program.
+bool compiledWithBlockSyncKick();
+
 Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
 
 // find() remembers its answers by code address and generation, which a new
