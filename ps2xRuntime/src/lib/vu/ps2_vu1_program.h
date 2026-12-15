@@ -916,12 +916,8 @@ private:
     PS2_VU_FORCE_INLINE void upper(float *value);
 
 #if PS2_VU_PROGRAM_NEON || PS2_VU_PROGRAM_SSE
-    template <uint32_t Upper>
+    template <uint32_t Upper, bool PushFlags = true>
     PS2_VU_FORCE_INLINE bool fastUpper(float *value);
-#endif
-#if PS2_VU_PROGRAM_SSE
-    template <uint32_t Upper>
-    PS2_VU_FORCE_INLINE bool fastUpperNoFlags(float *value);
 #endif
 
     template <uint32_t Upper>
@@ -1229,7 +1225,7 @@ PS2_VU_FORCE_INLINE void Frame::upper(float *value)
 #if PS2_VU_PROGRAM_SSE
         if constexpr (SkipFlags)
         {
-            if (fastUpperNoFlags<Upper>(value))
+            if (fastUpper<Upper, false>(value))
                 return;
         }
         else
@@ -1475,7 +1471,7 @@ PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
 // computeUpper's vector cases with the same range checks, but with the flags
 // built straight into the MAC layout. Results the checks do not clear take
 // the exact path.
-template <uint32_t Upper>
+template <uint32_t Upper, bool PushFlags>
 PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
 {
     constexpr uint32_t code = upperCode(Upper);
@@ -1549,7 +1545,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
                 return false;
             vst1q_f32(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
                 pushFlags(3u, fast::layout<dest>(zero, fast::negative(bits), vdupq_n_u32(0u)), 0u);
             return true;
         }
@@ -1575,7 +1571,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if (vminvq_u32(vorrq_u32(safe, fast::inactive<dest>())) == 0u)
                 return false;
             vst1q_f32(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
             {
                 // The accepted exponent bound excludes product overflow. A tiny
                 // product is exact zero only when one multiplicand is zero.
@@ -1651,7 +1647,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
                 return false;
             _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
                 pushFlags(3u, fast::layout<dest>(fast::mask(zero), _mm_movemask_ps(result), 0), 0u);
             return true;
         }
@@ -1677,7 +1673,7 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
             if ((fast::mask(safe) & fast::kLanes<dest>) != fast::kLanes<dest>)
                 return false;
             _mm_storeu_ps(value, result);
-            if constexpr (dest != 0u)
+            if constexpr (PushFlags && dest != 0u)
             {
                 const __m128i product = _mm_and_si128(_mm_castps_si128(_mm_mul_ps(left, right)), magnitudeMask);
                 const __m128i tiny = _mm_cmplt_epi32(product, _mm_set1_epi32(0x00800000));
@@ -1692,65 +1688,6 @@ PS2_VU_FORCE_INLINE bool Frame::fastUpper(float *value)
         }
     }
 #endif
-}
-#endif
-
-#if PS2_VU_PROGRAM_SSE
-template <uint32_t Upper>
-PS2_VU_FORCE_INLINE bool Frame::fastUpperNoFlags(float *value)
-{
-    constexpr uint32_t code = upperCode(Upper);
-    constexpr uint8_t dest = static_cast<uint8_t>((Upper >> 21u) & 15u);
-    constexpr uint8_t fs = static_cast<uint8_t>((Upper >> 11u) & 31u);
-    constexpr uint8_t ft = static_cast<uint8_t>((Upper >> 16u) & 31u);
-    constexpr bool cross = code == 0x2Eu && (dest & 1u) == 0u;
-    constexpr bool accumulate = (Upper & 0x3Fu) >= 0x3Cu;
-    constexpr bool simpleAdd = code <= 3u || code == 0x20u || code == 0x22u || code == 0x28u;
-    constexpr bool simpleSub = (code >= 4u && code <= 7u) || code == 0x24u || code == 0x26u || code == 0x2Cu;
-    constexpr bool simpleMul = (code >= 0x18u && code <= 0x1Cu) || code == 0x1Eu || code == 0x2Au || (cross && accumulate);
-    constexpr bool productSum = (code >= 8u && code <= 0xFu) || code == 0x21u || code == 0x23u ||
-                                code == 0x25u || code == 0x27u || code == 0x29u || code == 0x2Du || (cross && !accumulate);
-    constexpr bool subtract = (code >= 0xCu && code <= 0xFu) || code == 0x25u || code == 0x27u || code == 0x2Du || cross;
-    if constexpr (!simpleAdd && !simpleSub && !simpleMul && !productSum)
-        return false;
-    else
-    {
-        __m128 left = _mm_loadu_ps(m_state.vf[fs]);
-        __m128 right;
-        if constexpr (code <= 0xFu || (code >= 0x18u && code <= 0x1Bu))
-            right = _mm_set1_ps(m_state.vf[ft][code & 3u]);
-        else if constexpr (code == 0x1Cu || code == 0x20u || code == 0x21u || code == 0x24u || code == 0x25u)
-            right = _mm_set1_ps(m_state.q);
-        else if constexpr (code == 0x1Eu || code == 0x22u || code == 0x23u || code == 0x26u || code == 0x27u)
-            right = _mm_set1_ps(m_state.i);
-        else
-            right = _mm_loadu_ps(m_state.vf[ft]);
-#if defined(__aarch64__)
-        left = fast::flushDenormals(left);
-        right = fast::flushDenormals(right);
-#endif
-        if constexpr (cross)
-        {
-            left = _mm_shuffle_ps(left, left, _MM_SHUFFLE(3, 0, 2, 1));
-            right = _mm_shuffle_ps(right, right, _MM_SHUFFLE(3, 1, 0, 2));
-        }
-
-        __m128 result;
-        if constexpr (simpleAdd)
-            result = _mm_add_ps(left, right);
-        else if constexpr (simpleSub)
-            result = _mm_sub_ps(left, right);
-        else if constexpr (simpleMul)
-            result = _mm_mul_ps(left, right);
-        else
-            result = fast::productSum<subtract>(_mm_loadu_ps(m_state.acc), left, right);
-
-        const __m128 fltMax = _mm_set1_ps(std::numeric_limits<float>::max());
-        const __m128 negFltMax = _mm_set1_ps(-std::numeric_limits<float>::max());
-        result = _mm_min_ps(_mm_max_ps(result, negFltMax), fltMax);
-        _mm_storeu_ps(value, result);
-        return true;
-    }
 }
 #endif
 
