@@ -74,9 +74,19 @@ Routine find(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t gener
 // interpreter or memory can repeat; a VU1 reset starts the answers over.
 void forgetRoutines();
 
-// With PS2_VU_PROGRAM_PROFILE set, save the microcode image and entry of a
-// routine that has no compiled version, for compile_vu_programs.py.
-void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc);
+// Called where a VU1 program is entered or left at a PC with no compiled
+// routine, so the interpreter takes it. In a build that has compiled programs,
+// each image and entry is reported once on stderr, since the program is correct
+// but slower and nothing else says it happened. With PS2_VU_PROGRAM_PROFILE set,
+// also save the microcode image and entry, for compile_vu_programs.py.
+// `generation` is the microcode's code generation, as find() takes it.
+void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation);
+
+// How many distinct images and entries recordMissing has reported so far.
+uint32_t reportedMissingCount();
+
+// Starts the reports over, so a test does not depend on what ran before it.
+void forgetReportedMissing();
 
 // Replaces the directory PS2_VU_PROGRAM_PROFILE named; empty stops recording.
 void setProfileDirectory(std::string directory);

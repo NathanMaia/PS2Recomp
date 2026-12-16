@@ -467,7 +467,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
             }
         }
         else if (m_unit == Unit::VU1)
-            ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc);
+            ps2_vu_program::recordMissing(vuCode, codeSize, m_state.pc, generation);
     }
     const bool willInterp = timeVu1 && !programEnded && m_cycle < budgetEnd && !m_stopRequested &&
                             (m_state.pc + 8u <= codeSize);

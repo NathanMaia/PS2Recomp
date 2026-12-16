@@ -336,6 +336,47 @@ void register_ps2_vu1_program_tests()
                 checkEntry(t, entry, require);
         });
 
+        tc.Run("a program with no compiled routine is reported once", [](TestCase &t)
+        {
+            // Only a runtime built with compiled programs reports a missing one.
+            std::string error;
+            if (loadEntries(error).empty())
+                return;
+            constexpr uint32_t kLowerNop = 0x8000033Cu;
+            constexpr uint32_t kUpperNop = 0x000002FFu;
+            constexpr uint32_t kEBit = 0x40000000u;
+            const auto program = [=](uint32_t endPair)
+            {
+                std::vector<uint8_t> code(PS2_VU1_CODE_SIZE, 0u);
+                for (uint32_t pair = 0u; pair < 48u; ++pair)
+                {
+                    const uint32_t upper = pair == endPair ? (kUpperNop | kEBit) : kUpperNop;
+                    const uint32_t lower = kLowerNop;
+                    std::memcpy(&code[pair * 8u], &lower, sizeof(lower));
+                    std::memcpy(&code[pair * 8u + 4u], &upper, sizeof(upper));
+                }
+                return code;
+            };
+            const auto run = [&t](const std::vector<uint8_t> &code)
+            {
+                Side side;
+                t.IsTrue(side.initialize(code, true), "memory initializes");
+                side.reset(initialState(), initialData());
+                side.start(0u, kWideBudget);
+            };
+            ps2_vu_program::forgetReportedMissing();
+            run(program(2u));
+            t.IsTrue(ps2_vu_program::reportedMissingCount() == 1u, "a program the build lacks is reported");
+            run(program(2u));
+            t.IsTrue(ps2_vu_program::reportedMissingCount() == 1u, "the same program is not reported again");
+            run(program(3u));
+            t.IsTrue(ps2_vu_program::reportedMissingCount() == 2u, "another program is reported");
+            for (uint32_t endPair = 4u; endPair < 40u; ++endPair)
+                run(program(endPair));
+            t.IsTrue(ps2_vu_program::reportedMissingCount() == 16u, "reports stop at the limit");
+            ps2_vu_program::forgetReportedMissing();
+        });
+
         tc.Run("a recording notes where register jumps land", [](TestCase &t)
         {
             // The target comes from VU memory, so only running the code finds it.

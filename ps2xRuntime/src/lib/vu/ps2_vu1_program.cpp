@@ -119,17 +119,95 @@ void setProfileDirectory(std::string directory)
     profileDirectory() = std::move(directory);
 }
 
-void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc)
+namespace
 {
+constexpr uint32_t kMaxMissingReports = 16u;
+std::atomic<uint32_t> g_missingReported{0u};
+std::atomic<bool> g_missingOverflowed{false};
+std::mutex g_missingMutex;
+std::set<std::pair<uint64_t, uint32_t>> g_missingSeen;
+
+uint64_t imageHash(const uint8_t *code, uint32_t codeSize)
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (uint32_t i = 0; i < codeSize; ++i)
+        hash = (hash ^ code[i]) * 1099511628211ull;
+    return hash;
+}
+
+// A program with no compiled routine still runs, in the interpreter, which is
+// several times slower than the compiled one. Without this the only sign is a
+// frame rate that drops in one scene. Reported once per image and entry, up to
+// kMaxMissingReports, with the image id that PS2_VU_PROGRAM_PROFILE names the
+// saved file after.
+void reportMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
+{
+    // A build with no compiled programs, such as the generic runtime's tests,
+    // is not missing any.
+    if (std::size(kEntries) <= 1u || g_missingOverflowed.load(std::memory_order_relaxed))
+        return;
+    // The image is hashed once per entry and microcode generation, as find()
+    // answers once; a program that stays missing is looked up on every run.
+    struct Seen
+    {
+        const uint8_t *code = nullptr;
+        uint64_t generation = 0u;
+        uint64_t epoch = 0u;
+        uint32_t pc = 0u;
+        bool valid = false;
+    };
+    thread_local std::array<Seen, 2048> recent{};
+    Seen &slot = recent[(pc / 8u) & 2047u];
+    const uint64_t epoch = g_epoch.load(std::memory_order_relaxed);
+    if (slot.valid && slot.code == code && slot.generation == generation && slot.epoch == epoch &&
+        slot.pc == pc)
+        return;
+    slot = {code, generation, epoch, pc, true};
+
+    const uint64_t hash = imageHash(code, codeSize);
+    const std::lock_guard lock(g_missingMutex);
+    if (g_missingOverflowed.load(std::memory_order_relaxed) || !g_missingSeen.emplace(hash, pc).second)
+        return;
+    if (g_missingSeen.size() > kMaxMissingReports)
+    {
+        g_missingOverflowed.store(true, std::memory_order_relaxed);
+        std::fprintf(stderr, "[VU1] more programs without a compiled routine; not reporting further ones\n");
+        return;
+    }
+    g_missingReported.fetch_add(1u, std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "[VU1] no compiled routine for the program reached at 0x%X (image %016llx): running it in the "
+                 "interpreter, which is slower. PS2_VU_PROGRAM_PROFILE=<dir> saves it for compilation.\n",
+                 pc, static_cast<unsigned long long>(hash));
+}
+}
+
+uint32_t reportedMissingCount()
+{
+    return g_missingReported.load(std::memory_order_relaxed);
+}
+
+void forgetReportedMissing()
+{
+    {
+        const std::lock_guard lock(g_missingMutex);
+        g_missingSeen.clear();
+        g_missingReported.store(0u, std::memory_order_relaxed);
+        g_missingOverflowed.store(false, std::memory_order_relaxed);
+    }
+    forgetRoutines(); // each thread's recent answers are keyed by this epoch
+}
+
+void recordMissing(const uint8_t *code, uint32_t codeSize, uint32_t pc, uint64_t generation)
+{
+    reportMissing(code, codeSize, pc, generation);
     const std::string &directory = profileDirectory();
     if (directory.empty())
         return;
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
     static std::set<std::pair<uint64_t, uint32_t>> recorded;
-    uint64_t hash = 14695981039346656037ull;
-    for (uint32_t i = 0; i < codeSize; ++i)
-        hash = (hash ^ code[i]) * 1099511628211ull;
+    const uint64_t hash = imageHash(code, codeSize);
     if (!recorded.emplace(hash, pc).second)
         return;
     char name[20];
@@ -163,7 +241,7 @@ void noteJump(PS2Memory *memory, uint32_t target)
     seen.set(pair);
     const uint8_t *code = memory->getVU1Code();
     if (!find(code, PS2_VU1_CODE_SIZE, target, generation))
-        recordMissing(code, PS2_VU1_CODE_SIZE, target);
+        recordMissing(code, PS2_VU1_CODE_SIZE, target, generation);
 }
 
 void Access::pendVf(VU1Interpreter &vu, uint8_t reg, uint8_t lanes, uint64_t ready)
@@ -723,7 +801,7 @@ bool run(VU1Interpreter &vu, const uint8_t *code, uint32_t codeSize, uint64_t bu
         if (!routine)
         {
             if (Access::unit(vu) == Unit::VU1)
-                recordMissing(code, codeSize, pc);
+                recordMissing(code, codeSize, pc, program.generation());
             program.leave(pc);
             return false;
         }
