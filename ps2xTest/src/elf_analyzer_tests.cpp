@@ -2,6 +2,7 @@
 #include "ps2recomp/elf_analyzer.h"
 #include "ps2recomp/function_classifier.h"
 #include "ps2recomp/instructions.h"
+#include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/types.h"
 
 #include <unordered_map>
@@ -234,5 +235,49 @@ void register_elf_analyzer_tests()
                 std::vector<Instruction>{invalid, bne, filler, jtLui, jtAddiu, jtLoad, jtJump}, std::vector<Section>(),
                 readWord);
             t.Equals(invalidTables.size(), static_cast<size_t>(0),
-                     "bounds over guard limit should not produce a jump table"); }); });
+                     "bounds over guard limit should not produce a jump table"); });
+
+                       tc.Run("mmio detection resolves addresses from constant registers", [](TestCase &t)
+                              {
+            R5900Decoder decoder;
+            auto decodeSequence = [&decoder](uint32_t startAddress, const std::vector<uint32_t> &words)
+            {
+                std::vector<Instruction> decoded;
+                for (size_t i = 0; i < words.size(); ++i)
+                {
+                    decoded.push_back(decoder.decodeInstruction(startAddress + static_cast<uint32_t>(i * 4), words[i]));
+                }
+                return decoded;
+            };
+
+            // lui/ori + sw; lui/addiu + lw; a jal clears the registers, so the sw after its delay slot is unknown.
+            const auto first = decodeSequence(0x1000, {0x3C021000, 0x34422010, 0xAC430000, 0x3C021001, 0x2442C000,
+                                                       0x8C440000, 0x0C040000, 0x00000000, 0xAC430000});
+            const auto firstAccesses = ElfAnalyzer::detectMmioAccessesForHeuristics(first);
+            t.Equals(firstAccesses.size(), static_cast<size_t>(2), "only accesses with a known base should be reported");
+
+            auto swIt = firstAccesses.find(0x1008);
+            t.IsTrue(swIt != firstAccesses.end() && swIt->second == 0x10002010u,
+                     "sw at 0x1008 should resolve to 0x10002010");
+            auto lwIt = firstAccesses.find(0x1014);
+            t.IsTrue(lwIt != firstAccesses.end() && lwIt->second == 0x1000C000u,
+                     "lw at 0x1014 should resolve to 0x1000C000");
+
+            // A conditional branch falls through with the same registers, so both accesses resolve.
+            const auto second = decodeSequence(0x1000, {0x3C021000, 0x3442F000, 0x8C430000, 0x1060FFFE, 0x00000000, 0xAC430000});
+            const auto secondAccesses = ElfAnalyzer::detectMmioAccessesForHeuristics(second);
+            t.Equals(secondAccesses.size(), static_cast<size_t>(2), "branch should not clear the known base");
+            for (uint32_t address : {0x1008u, 0x1014u})
+            {
+                auto it = secondAccesses.find(address);
+                t.IsTrue(it != secondAccesses.end() && it->second == 0x1000F000u,
+                         "both accesses should resolve to 0x1000F000"); }
+
+            // A jump's delay slot still sees the registers set before the jump, so the sw resolves through jr.
+            const auto third = decodeSequence(0x1000, {0x3C021000, 0x03E00008, 0xAC430000});
+            const auto thirdAccesses = ElfAnalyzer::detectMmioAccessesForHeuristics(third);
+            t.Equals(thirdAccesses.size(), static_cast<size_t>(1), "jr delay slot should keep the known base");
+            auto jrIt = thirdAccesses.find(0x1008);
+            t.IsTrue(jrIt != thirdAccesses.end() && jrIt->second == 0x10000000u,
+                     "sw in jr delay slot at 0x1008 should resolve to 0x10000000"); }); });
 }

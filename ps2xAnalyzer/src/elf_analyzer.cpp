@@ -1,6 +1,7 @@
 #include "ps2recomp/elf_analyzer.h"
 #include "ps2recomp/analysis_passes.h"
 #include "ps2recomp/elf_parser.h"
+#include "ps2recomp/gif_dma_kick_analyzer.h"
 #include "ps2recomp/r5900_decoder.h"
 #include "ps2recomp/sce_symbol_scanner.h"
 #include "ps2recomp/toml_generator.h"
@@ -359,6 +360,13 @@ namespace ps2recomp
 
             const auto &instructions = getDecodedInstructions(func);
 
+            for (const auto &[instAddress, mmioAddress] : detectMmioAccessesForHeuristics(instructions))
+            {
+                m_mmioByInstructionAddress[instAddress] = mmioAddress;
+                std::cout << "Detected MMIO access at " << std::hex << instAddress
+                          << " -> " << mmioAddress << std::dec << std::endl;
+            }
+
             for (const auto &inst : instructions)
             {
                 if (inst.opcode == OPCODE_LW || inst.opcode == OPCODE_SW ||
@@ -445,15 +453,6 @@ namespace ps2recomp
                         if (baseAddr != 0)
                         {
                             uint32_t targetAddr = baseAddr + static_cast<int16_t>(inst.immediate);
-
-                            // Detect MMIO accesses
-                            if ((targetAddr >= 0x10000000 && targetAddr < 0x14000000) || // I/O
-                                (targetAddr >= 0x70000000 && targetAddr < 0x70004000))   // Scratchpad
-                            {
-                                m_mmioByInstructionAddress[inst.address] = targetAddr;
-                                std::cout << "Detected MMIO access at " << std::hex << inst.address
-                                          << " -> " << targetAddr << std::dec << std::endl;
-                            }
 
                             for (const auto &section : m_context.sections)
                             {
@@ -737,6 +736,30 @@ namespace ps2recomp
         const std::function<bool(uint32_t, uint32_t &)> &readWord)
     {
         return AnalysisPasses::detectJumpTables(instructions, sections, readWord);
+    }
+
+    std::unordered_map<uint32_t, uint32_t> ElfAnalyzer::detectMmioAccessesForHeuristics(const std::vector<Instruction> &instructions)
+    {
+        std::unordered_map<uint32_t, uint32_t> accesses;
+        ConstantRegisterState constants;
+        for (size_t i = 0; i < instructions.size(); ++i)
+        {
+            const Instruction &inst = instructions[i];
+            if (inst.opcode == OPCODE_LW || inst.opcode == OPCODE_SW)
+            {
+                const MemoryAccessHint hint = resolveMemoryAccessHint(inst, constants);
+                if (hint.hasAddress &&
+                    ((hint.address >= 0x10000000 && hint.address < 0x14000000) ||
+                     (hint.address >= 0x70000000 && hint.address < 0x70004000)))
+                    accesses[inst.address] = hint.address;
+            }
+            // A conditional branch falls through with the same registers; a jump or call does not.
+            if (!inst.isBranch && !inst.isJump)
+                updateConstantRegisters(inst, constants);
+            if (i > 0 && (instructions[i - 1].isJump || instructions[i - 1].isCall))
+                constants.clear();
+        }
+        return accesses;
     }
 
     void ElfAnalyzer::detectJumpTables()

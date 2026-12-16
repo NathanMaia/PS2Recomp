@@ -71,6 +71,9 @@ namespace ps2recomp
         bool m_emitInstructionComments = true;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
+        bool m_emitVu0Flags = false; // per function: true when it reads VU0 STATUS or MAC
+        enum class Vu0Op { Add, Sub, Mul, Product }; // Product: first stage of MADD/MSUB/OPMSUB
+        std::string vu0Expr(Vu0Op op, const std::string &lhs, const std::string &rhs, uint8_t destMask) const;
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);

@@ -8,6 +8,27 @@
 
 namespace ps2recomp
 {
+    namespace
+    {
+        std::string vf(uint8_t reg) { return fmt::format("ctx->vu0_vf[{}]", reg); }
+        std::string vfField(uint8_t reg, uint8_t field)
+        {
+            return fmt::format("_mm_shuffle_ps(ctx->vu0_vf[{0}], ctx->vu0_vf[{0}], _MM_SHUFFLE({1},{1},{1},{1}))", reg, field);
+        }
+        constexpr const char *kVuQ = "_mm_set1_ps(ctx->vu0_q)";
+        constexpr const char *kVuI = "_mm_set1_ps(ctx->vu0_i)";
+    }
+
+    std::string CodeGenerator::vu0Expr(Vu0Op op, const std::string &lhs, const std::string &rhs, uint8_t destMask) const
+    {
+        static constexpr const char *kPlain[] = {"PS2_VADD", "PS2_VSUB", "PS2_VMUL", "PS2_VMUL"};
+        static constexpr const char *kFlagged[] = {"ps2_vu0_add", "ps2_vu0_sub", "ps2_vu0_mul", "ps2_vu0_product"};
+        const auto index = static_cast<size_t>(op);
+        if (!m_emitVu0Flags || destMask == 0)
+            return fmt::format("{}({}, {})", kPlain[index], lhs, rhs);
+        return fmt::format("{}(ctx, {}, {}, 0x{:X}u)", kFlagged[index], lhs, rhs, static_cast<uint32_t>(destMask));
+    }
+
     std::string CodeGenerator::translateVU_VADD_Field(const Instruction &inst)
     {
         uint8_t vfd = inst.sa;
@@ -15,8 +36,7 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, vft, shuffle_pattern, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Add, vf(vfs), vfField(vft, field), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VSUB_Field(const Instruction &inst)
@@ -26,8 +46,7 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, vft, shuffle_pattern, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Sub, vf(vfs), vfField(vft, field), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VMUL_Field(const Instruction &inst)
@@ -37,8 +56,7 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, vft, shuffle_pattern, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Mul, vf(vfs), vfField(vft, field), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VADD(const Instruction &inst)
@@ -47,7 +65,7 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Add, vf(vfs), vf(vft), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VSUB(const Instruction &inst)
@@ -56,7 +74,7 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Sub, vf(vfs), vf(vft), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VMUL(const Instruction &inst)
@@ -65,7 +83,7 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vfs, vft, (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
+        return fmt::format("{{ __m128 res = {}; __m128i mask = _mm_set_epi32({}, {}, {}, {}); ctx->vu0_vf[{}] = PS2_VBLEND(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}", vu0Expr(Vu0Op::Mul, vf(vfs), vf(vft), dest_mask), (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0, (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0, vfd, vfd);
     }
 
     std::string CodeGenerator::translateVU_VDIV(const Instruction &inst)
@@ -75,25 +93,27 @@ namespace ps2recomp
         uint8_t fs_reg = inst.rd;
         uint8_t ft_reg = inst.rt;
 
-        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = (ft != 0.0f) ? (fs / ft) : 0.0f; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
+        const char *flags = m_emitVu0Flags ? " ps2_vu0_update_div_flags(ctx, (ft == 0.0f) ? ((fs == 0.0f) ? 0x10u : 0x20u) : 0u);" : "";
+        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = ps2_fpu_div_s(fs, ft, nullptr);{} }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf, flags);
     }
 
     std::string CodeGenerator::translateVU_VSQRT(const Instruction &inst)
     {
         uint8_t ftf = inst.vectorInfo.ftf;
         uint8_t ft_reg = inst.rt;
-        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = sqrtf(std::max(0.0f, ft)); }}", ft_reg, ft_reg, ftf);
+        const char *flags = m_emitVu0Flags ? " ps2_vu0_update_div_flags(ctx, (ft < 0.0f) ? 0x10u : 0u);" : "";
+        return fmt::format("{{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = ps2_fpu_sqrt_s(ft);{} }}", ft_reg, ft_reg, ftf, flags);
     }
 
     std::string CodeGenerator::translateVU_VRSQRT(const Instruction &inst)
     {
-        // Q = fs / sqrt(ft): games use the numerator, e.g. to scale a vector to a length.
-        // Other radicands still give 0, which keeps the host's NaNs, unknown to the PS2, from spreading.
+        // Q = fs / sqrt(|ft|), saturating to +-FLT_MAX as on the PS2, so this op never yields Inf/NaN.
         uint8_t fsf = inst.vectorInfo.fsf;
         uint8_t ftf = inst.vectorInfo.ftf;
         uint8_t fs_reg = inst.rd;
         uint8_t ft_reg = inst.rt;
-        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = (ft > 0.0f) ? (fs / sqrtf(ft)) : 0.0f; }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf);
+        const char *flags = m_emitVu0Flags ? " ps2_vu0_update_div_flags(ctx, (ft == 0.0f) ? ((fs == 0.0f) ? 0x10u : 0x20u) : ((ft < 0.0f) ? 0x10u : 0u));" : "";
+        return fmt::format("{{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,0,0,{}))); ctx->vu0_q = ps2_fpu_rsqrt_s(fs, std::fabs(ft), nullptr);{} }}", fs_reg, fs_reg, fsf, ft_reg, ft_reg, ftf, flags);
     }
 
     std::string CodeGenerator::translateVU_VMTIR(const Instruction &inst)
@@ -207,14 +227,12 @@ namespace ps2recomp
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3; // Extract field from function code
 
-        // Pre-construct the shuffle pattern to avoid format string issues
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
-                           "__m128 res = PS2_VADD(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs, vft, vft, shuffle_pattern,
+                           vu0Expr(Vu0Op::Product, vf(vfs), vfField(vft, field), dest_mask),
+                           vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -228,13 +246,12 @@ namespace ps2recomp
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3; // Extract field from function code
 
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs, vft, vft, shuffle_pattern,
+                           vu0Expr(Vu0Op::Product, vf(vfs), vfField(vft, field), dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -284,11 +301,12 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
-                           "__m128 res = PS2_VADD(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs, vft,
+                           vu0Expr(Vu0Op::Product, vf(vfs), vf(vft), dest_mask),
+                           vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -299,11 +317,12 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); "
-                           "__m128 res = PS2_VADD(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuQ, dest_mask),
+                           vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -314,11 +333,12 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
-                           "__m128 res = PS2_VADD(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuI, dest_mask),
+                           vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -372,10 +392,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Mul, vf(vfs), kVuI, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -386,10 +406,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Mul, vf(vfs), kVuQ, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -403,11 +423,13 @@ namespace ps2recomp
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         return fmt::format("{{ __m128 fs_yzx = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(3,0,2,1)); "
                            "__m128 ft_zxy = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(3,1,0,2)); "
-                           "__m128 mul_res = PS2_VMUL(fs_yzx, ft_zxy); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+                           "__m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
                            vfs, vfs, vft, vft,
+                           vu0Expr(Vu0Op::Product, "fs_yzx", "ft_zxy", dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -418,10 +440,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Add, vf(vfs), kVuQ, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -432,10 +454,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Add, vf(vfs), kVuI, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -447,11 +469,12 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs, vft,
+                           vu0Expr(Vu0Op::Product, vf(vfs), vf(vft), dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -477,10 +500,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Sub, vf(vfs), kVuI, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -491,10 +514,10 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); "
+        return fmt::format("{{ __m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Sub, vf(vfs), kVuQ, dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -505,11 +528,12 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuQ, dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -520,11 +544,12 @@ namespace ps2recomp
         uint8_t vfd = inst.sa;
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",
-                           vfs,
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuI, dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask),
                            (dest_mask & 0x1) ? -1 : 0, (dest_mask & 0x2) ? -1 : 0,
                            (dest_mask & 0x4) ? -1 : 0, (dest_mask & 0x8) ? -1 : 0,
                            vfd, vfd);
@@ -536,11 +561,9 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
+        return fmt::format("{{ __m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, vft, shuffle_pattern, codegen::vuMaskExpr(dest_mask));
+                           vu0Expr(Vu0Op::Add, vf(vfs), vfField(vft, field), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VSUBA_Field(const Instruction &inst)
@@ -549,11 +572,9 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
+        return fmt::format("{{ __m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, vft, shuffle_pattern, codegen::vuMaskExpr(dest_mask));
+                           vu0Expr(Vu0Op::Sub, vf(vfs), vfField(vft, field), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMADDA_Field(const Instruction &inst)
@@ -562,12 +583,11 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
-                           "__m128 res = PS2_VADD(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, vft, shuffle_pattern, codegen::vuMaskExpr(dest_mask));
+                           vu0Expr(Vu0Op::Product, vf(vfs), vfField(vft, field), dest_mask),
+                           vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMSUBA_Field(const Instruction &inst)
@@ -576,12 +596,11 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
-                           "__m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); "
+        return fmt::format("{{ __m128 mul_res = {}; "
+                           "__m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, vft, shuffle_pattern, codegen::vuMaskExpr(dest_mask));
+                           vu0Expr(Vu0Op::Product, vf(vfs), vfField(vft, field), dest_mask),
+                           vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMULA_Field(const Instruction &inst)
@@ -590,11 +609,9 @@ namespace ps2recomp
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         uint8_t field = inst.function & 0x3;
-        std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {})); "
+        return fmt::format("{{ __m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, vft, shuffle_pattern, codegen::vuMaskExpr(dest_mask));
+                           vu0Expr(Vu0Op::Mul, vf(vfs), vfField(vft, field), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VADDA(const Instruction &inst)
@@ -602,24 +619,24 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Add, vf(vfs), vf(vft), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VADDAq(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Add, vf(vfs), kVuQ, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VADDAi(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VADD(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Add, vf(vfs), kVuI, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VSUBA(const Instruction &inst)
@@ -627,24 +644,24 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Sub, vf(vfs), vf(vft), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VSUBAq(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Sub, vf(vfs), kVuQ, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VSUBAi(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VSUB(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Sub, vf(vfs), kVuI, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMADDA(const Instruction &inst)
@@ -652,24 +669,24 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); __m128 res = PS2_VADD(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), vf(vft), dest_mask), vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMADDAq(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); __m128 res = PS2_VADD(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuQ, dest_mask), vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMADDAi(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); __m128 res = PS2_VADD(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuI, dest_mask), vu0Expr(Vu0Op::Add, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMSUBA(const Instruction &inst)
@@ -677,24 +694,24 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); __m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), vf(vft), dest_mask), vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMSUBAq(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); __m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuQ, dest_mask), vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMSUBAi(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 mul_res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); __m128 res = PS2_VSUB(ctx->vu0_acc, mul_res); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 mul_res = {}; __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Product, vf(vfs), kVuI, dest_mask), vu0Expr(Vu0Op::Sub, "ctx->vu0_acc", "mul_res", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMULA(const Instruction &inst)
@@ -702,24 +719,24 @@ namespace ps2recomp
         uint8_t vfs = inst.rd;
         uint8_t vft = inst.rt;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], ctx->vu0_vf[{}]); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vft, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Mul, vf(vfs), vf(vft), dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMULAq(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_q)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Mul, vf(vfs), kVuQ, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VMULAi(const Instruction &inst)
     {
         uint8_t vfs = inst.rd;
         uint8_t dest_mask = inst.vectorInfo.vectorField;
-        return fmt::format("{{ __m128 res = PS2_VMUL(ctx->vu0_vf[{}], _mm_set1_ps(ctx->vu0_i)); ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, codegen::vuMaskExpr(dest_mask));
+        return fmt::format("{{ __m128 res = {}; ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
+                           vu0Expr(Vu0Op::Mul, vf(vfs), kVuI, dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VOPMULA(const Instruction &inst)
@@ -729,9 +746,9 @@ namespace ps2recomp
         uint8_t dest_mask = inst.vectorInfo.vectorField;
         return fmt::format("{{ __m128 fs_yzx = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(3,0,2,1)); "
                            "__m128 ft_zxy = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(3,1,0,2)); "
-                           "__m128 res = PS2_VMUL(fs_yzx, ft_zxy); "
+                           "__m128 res = {}; "
                            "ctx->vu0_acc = _mm_blendv_ps(ctx->vu0_acc, res, {}); }}",
-                           vfs, vfs, vft, vft, codegen::vuMaskExpr(dest_mask));
+                           vfs, vfs, vft, vft, vu0Expr(Vu0Op::Mul, "fs_yzx", "ft_zxy", dest_mask), codegen::vuMaskExpr(dest_mask));
     }
 
     std::string CodeGenerator::translateVU_VITOF(const Instruction &inst, int shift)
@@ -759,7 +776,7 @@ namespace ps2recomp
 
         return fmt::format("{{ __m128 src = ctx->vu0_vf[{}]; "
                            "src = _mm_mul_ps(src, _mm_set1_ps({})); "
-                           "__m128i res_i = _mm_cvttps_epi32(src); "
+                           "__m128i res_i = ps2_vu_ftoi(src); "
                            "__m128 res = _mm_castsi128_ps(res_i); "
                            "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
                            "ctx->vu0_vf[{}] = _mm_blendv_ps(ctx->vu0_vf[{}], res, _mm_castsi128_ps(mask)); }}",

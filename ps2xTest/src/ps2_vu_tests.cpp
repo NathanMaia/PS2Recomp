@@ -6,11 +6,14 @@
 #include "runtime/gs/gs_frontend.h"
 #include "Kernel/Stubs/VU.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <random>
 #include <vector>
 
 namespace
@@ -1154,6 +1157,289 @@ void register_ps2_vu_tests()
             float out[16]{};
             readMat4(env, kDst, out);
             t.IsTrue(nearlyEqual(out[0], 0.0f), "DropShadowMatrix point mode should subtract d before scaling by k");
+        });
+
+        tc.Run("VU0_fmac_flags_lanes_and_sticky", [](TestCase &t)
+        {
+            const float maxF = std::numeric_limits<float>::max();
+            R5900Context ctx{};
+            ctx.vu0_status = 0;
+            ps2_vu0_add(&ctx, _mm_set_ps(-2.0f, maxF, 0.0f, -1.0f), _mm_set_ps(0.0f, maxF, 0.0f, 0.0f), 0xEu);
+            t.Equals(ctx.vu0_mac_flags, 0x2084u, "VU0 MAC flags: y zero, x negative, z overflow, w masked out");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x2CBu, "VU0 STATUS keeps live and sticky Z/S/O flags");
+
+            ps2_vu0_add(&ctx, _mm_set1_ps(1.0f), _mm_setzero_ps(), 0xFu);
+            t.Equals(ctx.vu0_mac_flags, 0u, "VU0 MAC flags clear for normal positive lanes");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x2C0u, "VU0 STATUS sticky flags survive a clean result");
+
+            R5900Context denorm{};
+            denorm.vu0_status = 0;
+            ps2_vu0_sub(&denorm, _mm_set_ps(0.0f, 0.0f, 0.0f, std::bit_cast<float>(0x80C00000u)),
+                        _mm_set_ps(0.0f, 0.0f, 0.0f, std::bit_cast<float>(0x80800000u)), 0x8u);
+            t.Equals(denorm.vu0_mac_flags, 0x888u, "VU0 denormal lane sets Z, S and U");
+            t.Equals(static_cast<uint32_t>(denorm.vu0_status), 0x1C7u, "VU0 STATUS sticky copies for denormal lane");
+        });
+
+        tc.Run("VU0_sticky_product_and_div_flags", [](TestCase &t)
+        {
+            R5900Context ctx{};
+            ctx.vu0_status = 0;
+            ps2_vu0_product(&ctx, _mm_set1_ps(-1.0f), _mm_set1_ps(1.0f), 0x8u);
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x80u, "MADD product sets only the sticky S copy");
+
+            R5900Context div{};
+            div.vu0_status = 0;
+            ps2_vu0_update_div_flags(&div, 0x20u);
+            t.Equals(static_cast<uint32_t>(div.vu0_status), 0x820u, "VDIV divide-by-zero sets D and its sticky copy");
+            ps2_vu0_update_div_flags(&div, 0u);
+            t.Equals(static_cast<uint32_t>(div.vu0_status), 0x800u, "VDIV without an exception keeps the sticky D copy");
+        });
+
+        tc.Run("VU0_ftoi_truncates_and_saturates", [](TestCase &t)
+        {
+            int32_t out[4]{};
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(out), ps2_vu_ftoi(_mm_set_ps(-3e9f, 3e9f, -3.7f, 3.7f)));
+            t.IsTrue(out[0] == 3 && out[1] == -3 && out[2] == INT32_MAX && out[3] == INT32_MIN,
+                     "VFTOI should truncate toward zero and saturate positive overflow to INT32_MAX");
+        });
+
+        tc.Run("VU0_flags_preserve_existing_status", [](TestCase &t)
+        {
+            // Existing STATUS bits (live flags, I/D, sticky copies) must survive each update.
+            // _mm_set_ps takes (w, z, y, x); dest bit3=x, bit2=y, bit1=z, bit0=w.
+            R5900Context prodCtx{};
+            prodCtx.vu0_status = 0x041;
+            ps2_vu0_product(&prodCtx, _mm_set_ps(1.0f, 1.0f, -1.0f, 1.0f), _mm_set1_ps(1.0f), 0x4u);
+            t.Equals(static_cast<uint32_t>(prodCtx.vu0_status), 0x0C1u,
+                     "MADD product with y negative adds S and its sticky copy to existing STATUS");
+            prodCtx.vu0_status = 0x041;
+            ps2_vu0_product(&prodCtx, _mm_set_ps(1.0f, 1.0f, -1.0f, 1.0f), _mm_set1_ps(1.0f), 0x8u);
+            t.Equals(static_cast<uint32_t>(prodCtx.vu0_status), 0x041u,
+                     "MADD product masked to positive x keeps existing STATUS bits");
+
+            R5900Context fmacCtx{};
+            fmacCtx.vu0_status = 0xC30;
+            ps2_vu0_add(&fmacCtx, _mm_set1_ps(1.0f), _mm_setzero_ps(), 0xFu);
+            t.Equals(static_cast<uint32_t>(fmacCtx.vu0_status), 0xC30u,
+                     "FMAC clean result keeps existing I/D and sticky bits");
+
+            R5900Context divCtx{};
+            divCtx.vu0_status = 0x3CF;
+            ps2_vu0_update_div_flags(&divCtx, 0u);
+            t.Equals(static_cast<uint32_t>(divCtx.vu0_status), 0x3CFu,
+                     "VDIV without an exception keeps existing STATUS bits");
+
+            int32_t ftoiMax[4]{}, ftoiEdge[4]{};
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ftoiMax), ps2_vu_ftoi(_mm_set1_ps(2147483648.0f)));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(ftoiEdge), ps2_vu_ftoi(_mm_set1_ps(2147483520.0f)));
+            t.IsTrue(ftoiMax[0] == INT32_MAX && ftoiMax[1] == INT32_MAX &&
+                         ftoiMax[2] == INT32_MAX && ftoiMax[3] == INT32_MAX,
+                     "VFTOI of 2^31 should saturate every lane to INT32_MAX");
+            t.IsTrue(ftoiEdge[0] == 2147483520 && ftoiEdge[1] == 2147483520 &&
+                         ftoiEdge[2] == 2147483520 && ftoiEdge[3] == 2147483520,
+                     "VFTOI of 2147483520 (largest exact float below 2^31) should stay exact in every lane");
+        });
+
+        tc.Run("VU0_flag_math_saturates_and_flushes", [](TestCase &t)
+        {
+            const float maxF = std::numeric_limits<float>::max();
+            const float minF = std::numeric_limits<float>::min();
+            const float inf = std::numeric_limits<float>::infinity();
+            // All lanes carry the same value in every row and the result is never masked by dest,
+            // so x, y, z and w must match expectBits.
+            const auto check = [&t](const char *name, __m128 got, uint32_t expectBits,
+                                    const R5900Context &ctx, uint32_t expectMac, uint32_t expectStatus)
+            {
+                uint32_t lanes[4]{};
+                std::memcpy(lanes, &got, sizeof(lanes));
+                t.IsTrue(lanes[0] == expectBits && lanes[1] == expectBits && lanes[2] == expectBits && lanes[3] == expectBits,
+                         std::string(name) + ": result bits");
+                t.Equals(ctx.vu0_mac_flags, expectMac, std::string(name) + ": MAC");
+                t.Equals(static_cast<uint32_t>(ctx.vu0_status), expectStatus, std::string(name) + ": STATUS");
+            };
+
+            { R5900Context c{}; check("sub(Inf, Inf)", ps2_vu0_sub(&c, _mm_set1_ps(inf), _mm_set1_ps(inf), 0xEu), 0x00000000u, c, 0x000Eu, 0x041u); }
+            { R5900Context c{}; check("sub(NaN, NaN)", ps2_vu0_sub(&c, _mm_set1_ps(std::bit_cast<float>(0xFFC00001u)),
+                                                                   _mm_set1_ps(std::bit_cast<float>(0xFFC00001u)), 0xEu), 0x00000000u, c, 0x000Eu, 0x041u); }
+            { R5900Context c{}; check("add(M, M)", ps2_vu0_add(&c, _mm_set1_ps(maxF), _mm_set1_ps(maxF), 0xEu), 0x7F7FFFFFu, c, 0xE000u, 0x208u); }
+            { R5900Context c{}; check("sub(-M, M)", ps2_vu0_sub(&c, _mm_set1_ps(-maxF), _mm_set1_ps(maxF), 0xEu), 0xFF7FFFFFu, c, 0xE0E0u, 0x28Au); }
+            { R5900Context c{}; check("mul(FLT_MIN, 0.5)", ps2_vu0_mul(&c, _mm_set1_ps(minF), _mm_set1_ps(0.5f), 0xEu), 0x00000000u, c, 0x0E0Eu, 0x145u); }
+            { R5900Context c{}; check("mul(-FLT_MIN, 0.5)", ps2_vu0_mul(&c, _mm_set1_ps(-minF), _mm_set1_ps(0.5f), 0xEu), 0x80000000u, c, 0x0EEEu, 0x1C7u); }
+            { R5900Context c{}; check("mul(FLT_MIN, FLT_MIN)", ps2_vu0_mul(&c, _mm_set1_ps(minF), _mm_set1_ps(minF), 0xEu), 0x00000000u, c, 0x0E0Eu, 0x145u); }
+            { R5900Context c{}; check("add(-denormal, -0.0)", ps2_vu0_add(&c, _mm_set1_ps(std::bit_cast<float>(0x80000001u)), _mm_set1_ps(-0.0f), 0xEu), 0x80000000u, c, 0x00EEu, 0x0C3u); }
+            // dest 0xF: the w lane is checked too, through the MAC nibble 0x000F / 0xF000.
+            { R5900Context c{}; check("sub(Inf, Inf) dest W", ps2_vu0_sub(&c, _mm_set1_ps(inf), _mm_set1_ps(inf), 0xFu), 0x00000000u, c, 0x000Fu, 0x041u); }
+            { R5900Context c{}; check("add(M, M) dest W", ps2_vu0_add(&c, _mm_set1_ps(maxF), _mm_set1_ps(maxF), 0xFu), 0x7F7FFFFFu, c, 0xF000u, 0x208u); }
+            // FLT_MAX + 2^74 is inside the double sum but below half a float ulp: it truncates to FLT_MAX without overflow.
+            { R5900Context c{}; check("add(M, 2^74) truncates", ps2_vu0_add(&c, _mm_set1_ps(maxF), _mm_set1_ps(std::bit_cast<float>(0x64C00000u)), 0xEu), 0x7F7FFFFFu, c, 0u, 0u); }
+
+            // MADD: the product saturates and only raises sticky flags, then the add sees +-FLT_MAX.
+            R5900Context madd{};
+            const __m128 product = ps2_vu0_product(&madd, _mm_set1_ps(maxF), _mm_set1_ps(2.0f), 0xEu);
+            check("MADD product(M, 2)", product, 0x7F7FFFFFu, madd, 0u, 0x200u);
+            check("MADD add(-M, product)", ps2_vu0_add(&madd, _mm_set1_ps(-maxF), product, 0xEu), 0u, madd, 0x000Eu, 0x241u);
+        });
+
+        tc.Run("VU0_flag_math_keeps_normal_results", [](TestCase &t)
+        {
+            std::mt19937 rng(20261216u);
+            const auto normalBits = [&rng]() -> uint32_t {
+                const uint32_t sign = (static_cast<uint32_t>(rng()) & 1u) << 31;
+                const uint32_t exponent = (64u + static_cast<uint32_t>(rng()) % 126u) << 23;
+                return sign | exponent | (static_cast<uint32_t>(rng()) & 0x7FFFFFu);
+            };
+            const auto same = [](__m128 x, __m128 y) {
+                return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_castps_si128(x), _mm_castps_si128(y)))) == 0xF;
+            };
+            unsigned mismatches = 0;
+            for (unsigned i = 0; i < 10000; ++i)
+            {
+                uint32_t ab[4]{}, bb[4]{};
+                for (unsigned lane = 0; lane < 4; ++lane)
+                {
+                    ab[lane] = normalBits();
+                    bb[lane] = normalBits();
+                }
+                const __m128 a = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(ab)));
+                const __m128 b = _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(bb)));
+                R5900Context ctx{};
+                if (!same(ps2_vu0_add(&ctx, a, b, 0xFu), _mm_add_ps(a, b))) ++mismatches;
+                if (!same(ps2_vu0_sub(&ctx, a, b, 0xFu), _mm_sub_ps(a, b))) ++mismatches;
+                if (!same(ps2_vu0_mul(&ctx, a, b, 0xFu), _mm_mul_ps(a, b))) ++mismatches;
+            }
+            t.Equals(mismatches, 0u, "VU0 add/sub/mul in normal range must match SSE single precision bit for bit");
+        });
+
+        tc.Run("VU0_flag_math_matches_VU0_interpreter", [](TestCase &t)
+        {
+            auto vu = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU0);
+            auto gs = std::make_unique<GS>();
+            const uint32_t edges[] = {
+                0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x007fffffu, 0x00800000u,
+                0x80800000u, 0x00c00000u, 0x80c00000u, 0x3f800000u, 0xbf800000u, 0x4b800000u,
+                0x7f000000u, 0x7f7ffffeu, 0x7f7fffffu, 0xff7fffffu, 0x7f800000u, 0xff800000u,
+                0x7fc00001u, 0xffc00001u
+            };
+            const uint32_t ftSpecial[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x00000001u, 0x80000001u};
+            const char *const opNames[] = {"ADD", "SUB", "MUL", "MADD", "MSUB", "OPMSUB"};
+            const uint32_t opCodes[] = {0x28u, 0x2Cu, 0x2Au, 0x29u, 0x2Du, 0x2Eu};
+            constexpr unsigned kSamples = 2000;
+            constexpr unsigned kEdgeCount = sizeof(edges) / sizeof(edges[0]);
+
+            std::mt19937 rng(0xD08u);
+            const auto rand32 = [&rng]() { return static_cast<uint32_t>(rng()); };
+            const auto intLane = [&rand32]() {
+                return std::bit_cast<uint32_t>(static_cast<float>(static_cast<int>(rand32() % 201u) - 100));
+            };
+            const auto edgeOrRandom = [&rand32, &edges]() -> uint32_t {
+                return (rand32() & 1u) ? edges[rand32() % kEdgeCount] : rand32();
+            };
+            const auto edgeOrInt = [&rand32, &edges, &intLane]() -> uint32_t {
+                return (rand32() & 1u) ? edges[rand32() % kEdgeCount] : intLane();
+            };
+            const auto load = [](const uint32_t (&b)[4]) {
+                return _mm_set_ps(std::bit_cast<float>(b[3]), std::bit_cast<float>(b[2]),
+                                  std::bit_cast<float>(b[1]), std::bit_cast<float>(b[0]));
+            };
+            // Same ULP rule as the screen-clip test: truncation vs round-to-nearest may differ by 1.
+            const auto closeEnough = [](uint32_t a, uint32_t b) {
+                if (a == b) return true;
+                if (((a ^ b) & 0x80000000u) != 0) return false;
+                return (a > b ? a - b : b - a) == 1u;
+            };
+
+            for (unsigned opIndex = 0; opIndex < 6; ++opIndex)
+            {
+                uint32_t code[16]{};
+                uint8_t data[16]{};
+                for (unsigned pair = 0; pair < 8; ++pair)
+                    code[pair * 2 + 1] = 0x800002ffu; // I-bit NOP ignores the lower word.
+                // dest (bits 21-24) is filled in per sample below.
+                const uint32_t lowerBase = 0x80000000u | (2u << 16) | (1u << 11) | (4u << 6) | opCodes[opIndex];
+                code[13] |= 0x40000000u;
+
+                const bool product = opIndex >= 3;
+                unsigned vfMismatch = 0;
+                unsigned statusMismatch = 0;
+                unsigned macMismatch = 0;
+                for (unsigned sample = 0; sample < kSamples; ++sample)
+                {
+                    const bool evenSample = (sample % 2) == 0;
+                    // ADD/SUB/MUL/MADD/MSUB rotate dest through 1..15 (bit 3=x, 2=y, 1=z, 0=w); OPMSUB keeps 0xE.
+                    const uint32_t destMask = opIndex < 5 ? 1u + (sample % 15u) : 0xEu;
+                    code[1] = lowerBase | (destMask << 21);
+                    uint32_t fs[4]{}, ft[4]{}, acc[4]{};
+                    for (unsigned lane = 0; lane < 4; ++lane)
+                    {
+                        acc[lane] = edgeOrRandom();
+                        if (!product)
+                        {
+                            fs[lane] = edgeOrRandom();
+                            ft[lane] = edgeOrRandom();
+                        }
+                        else if (evenSample)
+                        {
+                            fs[lane] = edgeOrInt();
+                            acc[lane] = edgeOrInt();
+                            ft[lane] = ftSpecial[rand32() % 6u];
+                        }
+                        else
+                        {
+                            fs[lane] = intLane();
+                            ft[lane] = intLane();
+                            acc[lane] = intLane();
+                        }
+                    }
+
+                    vu->reset();
+                    std::memcpy(vu->state().vf[1], fs, sizeof(fs));
+                    std::memcpy(vu->state().vf[2], ft, sizeof(ft));
+                    std::memcpy(vu->state().acc, acc, sizeof(acc));
+                    vu->execute(reinterpret_cast<uint8_t *>(code), sizeof(code), data, sizeof(data), *gs, nullptr, 0, 0, 0, 64);
+
+                    const __m128 vfs = load(fs);
+                    const __m128 vft = load(ft);
+                    const __m128 vacc = load(acc);
+                    R5900Context hc{};
+                    __m128 expected = _mm_setzero_ps();
+                    switch (opIndex)
+                    {
+                    case 0: expected = ps2_vu0_add(&hc, vfs, vft, destMask); break;
+                    case 1: expected = ps2_vu0_sub(&hc, vfs, vft, destMask); break;
+                    case 2: expected = ps2_vu0_mul(&hc, vfs, vft, destMask); break;
+                    case 3: expected = ps2_vu0_add(&hc, vacc, ps2_vu0_product(&hc, vfs, vft, destMask), destMask); break;
+                    case 4: expected = ps2_vu0_sub(&hc, vacc, ps2_vu0_product(&hc, vfs, vft, destMask), destMask); break;
+                    default:
+                        // OPMSUB: acc - fs.yzx * ft.zxy, as in the interpreter.
+                        expected = ps2_vu0_sub(&hc, vacc,
+                                               ps2_vu0_product(&hc, _mm_shuffle_ps(vfs, vfs, _MM_SHUFFLE(3, 0, 2, 1)),
+                                                               _mm_shuffle_ps(vft, vft, _MM_SHUFFLE(3, 1, 0, 2)), 0xEu),
+                                               0xEu);
+                        break;
+                    }
+
+                    float want[4]{};
+                    _mm_storeu_ps(want, expected);
+                    for (unsigned lane = 0; lane < 4; ++lane)
+                    {
+                        if ((destMask & (8u >> lane)) == 0)
+                            continue; // only the dest lanes are written; lane 3 is w
+                        const uint32_t gotBits = std::bit_cast<uint32_t>(vu->state().vf[4][lane]);
+                        const uint32_t wantBits = std::bit_cast<uint32_t>(want[lane]);
+                        if (!closeEnough(gotBits, wantBits))
+                            ++vfMismatch;
+                    }
+                    if (static_cast<uint32_t>(hc.vu0_status) != vu->state().status)
+                        ++statusMismatch;
+                    if (static_cast<uint32_t>(hc.vu0_mac_flags) != vu->state().mac)
+                        ++macMismatch;
+                }
+
+                const std::string op = opNames[opIndex];
+                t.Equals(vfMismatch, 0u, "VU0 " + op + " result lanes must match the VU0 interpreter");
+                t.Equals(statusMismatch, 0u, "VU0 " + op + " STATUS must match the VU0 interpreter");
+                t.Equals(macMismatch, 0u, "VU0 " + op + " MAC flags must match the VU0 interpreter");
+            }
         });
 
         tc.Run("COP1_R5900_saturation", [](TestCase &t)

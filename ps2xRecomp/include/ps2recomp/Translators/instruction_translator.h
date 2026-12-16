@@ -17,7 +17,6 @@ namespace ps2recomp
         std::string translate(const Instruction &inst, const MemoryAccessHint &memoryHint);
 
     private:
-        MemoryAccessHint effectiveMemoryHintFor(const Instruction &inst, const MemoryAccessHint &memoryHint) const;
         std::string translateMemoryRead(const Instruction &inst,
                                         const MemoryAccessHint &memoryHint,
                                         int width,

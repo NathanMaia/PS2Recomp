@@ -67,26 +67,16 @@ namespace ps2recomp
     {
     }
 
-    MemoryAccessHint InstructionTranslator::effectiveMemoryHintFor(const Instruction &inst, const MemoryAccessHint &memoryHint) const
-    {
-        MemoryAccessHint effectiveMemoryHint = memoryHint;
-        if (inst.isMmio)
-        {
-            effectiveMemoryHint.hasAddress = true;
-            effectiveMemoryHint.address = inst.mmioAddress;
-        }
-
-        return effectiveMemoryHint;
-    }
-
     std::string InstructionTranslator::translateMemoryRead(const Instruction &inst,
                                                            const MemoryAccessHint &memoryHint,
                                                            int width,
                                                            const std::string &addr) const
     {
+        // LQ/SQ/LQC2/SQC2 ignore the low four address bits.
+        const std::string accessAddr = width == 128 ? fmt::format("(({}) & ~0xFu)", addr) : addr;
         if (memoryHint.hasAddress)
         {
-            const uint32_t resolvedAddress = memoryHint.address;
+            const uint32_t resolvedAddress = width == 128 ? (memoryHint.address & ~0xFu) : memoryHint.address;
             const std::string resolvedAddressExpr = addressLiteral(resolvedAddress);
             if (inst.isMmio || Ps2IsSpecialAddress(resolvedAddress))
             {
@@ -97,9 +87,9 @@ namespace ps2recomp
 
         if (inst.isMmio)
         {
-            return fmt::format("runtime->Load{}(rdram, ctx, {})", width, addr);
+            return fmt::format("runtime->Load{}(rdram, ctx, {})", width, accessAddr);
         }
-        return fmt::format("READ{}({})", width, addr);
+        return fmt::format("READ{}({})", width, accessAddr);
     }
 
     std::string InstructionTranslator::translateMemoryWrite(const Instruction &inst,
@@ -108,9 +98,11 @@ namespace ps2recomp
                                                             const std::string &addr,
                                                             const std::string &value) const
     {
+        // LQ/SQ/LQC2/SQC2 ignore the low four address bits.
+        const std::string accessAddr = width == 128 ? fmt::format("(({}) & ~0xFu)", addr) : addr;
         if (memoryHint.hasAddress)
         {
-            const uint32_t resolvedAddress = memoryHint.address;
+            const uint32_t resolvedAddress = width == 128 ? (memoryHint.address & ~0xFu) : memoryHint.address;
             const std::string resolvedAddressExpr = addressLiteral(resolvedAddress);
             if (inst.isMmio || Ps2IsSpecialAddress(resolvedAddress))
             {
@@ -121,9 +113,9 @@ namespace ps2recomp
 
         if (inst.isMmio)
         {
-            return fmt::format("runtime->Store{}(rdram, ctx, {}, {})", width, addr, value);
+            return fmt::format("runtime->Store{}(rdram, ctx, {}, {})", width, accessAddr, value);
         }
-        return fmt::format("WRITE{}({}, {})", width, addr, value);
+        return fmt::format("WRITE{}({}, {})", width, accessAddr, value);
     }
 
     std::string InstructionTranslator::translate(const Instruction &inst, const MemoryAccessHint &memoryHint)
@@ -133,16 +125,14 @@ namespace ps2recomp
             return m_codeGenerator.translateMMIInstruction(inst);
         }
 
-        const MemoryAccessHint effectiveMemoryHint = effectiveMemoryHintFor(inst, memoryHint);
-
         auto genRead = [&](int width, const std::string &addr)
         {
-            return translateMemoryRead(inst, effectiveMemoryHint, width, addr);
+            return translateMemoryRead(inst, memoryHint, width, addr);
         };
 
         auto genWrite = [&](int width, const std::string &addr, const std::string &val)
         {
-            return translateMemoryWrite(inst, effectiveMemoryHint, width, addr, val);
+            return translateMemoryWrite(inst, memoryHint, width, addr, val);
         };
 
         switch (inst.opcode)
@@ -194,7 +184,7 @@ namespace ps2recomp
         case OPCODE_LHU:
             return fmt::format("SET_GPR_U32(ctx, {}, (uint16_t){});", inst.rt, genRead(16, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_LWU:
-            return fmt::format("SET_GPR_U32(ctx, {}, {});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+            return fmt::format("SET_GPR_U64(ctx, {}, (uint64_t)(uint32_t){});", inst.rt, genRead(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
         case OPCODE_SB:
             return genWrite(8, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("(uint8_t)GPR_U32(ctx, {})", inst.rt)) + ";";
         case OPCODE_SH:

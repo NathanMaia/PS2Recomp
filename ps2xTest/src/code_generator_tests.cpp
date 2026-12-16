@@ -212,8 +212,42 @@ void register_code_generator_tests()
         const size_t radicand = vu.find("ctx->vu0_vf[6], ctx->vu0_vf[6], _MM_SHUFFLE(0,0,0,0)");
         t.IsTrue(numerator != std::string::npos && radicand != std::string::npos && numerator < radicand,
                  "VRSQRT reads fs.fsf as the numerator and ft.ftf as the radicand");
-        t.IsTrue(vu.find("ctx->vu0_q = (ft > 0.0f) ? (fs / sqrtf(ft)) : 0.0f;") != std::string::npos,
-                 "VRSQRT divides the numerator by the root and keeps 0 for other radicands");
+        t.IsTrue(vu.find("ctx->vu0_q = ps2_fpu_rsqrt_s(fs, std::fabs(ft), nullptr);") != std::string::npos,
+                 "VRSQRT uses |ft| and saturates");
+    });
+
+    tc.Run("VDIV, VSQRT and VFTOI use the saturating helpers", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+        Instruction inst{};
+        inst.rd = 1;
+        inst.rt = 2;
+        inst.vectorInfo.vectorField = 0xF;
+
+        const auto div = gen.translateVU_VDIV(inst);
+        t.IsTrue(div.find("ctx->vu0_q = ps2_fpu_div_s(fs, ft, nullptr);") != std::string::npos,
+                 "VDIV uses the saturating div helper");
+
+        const auto sqrt = gen.translateVU_VSQRT(inst);
+        t.IsTrue(sqrt.find("ctx->vu0_q = ps2_fpu_sqrt_s(ft);") != std::string::npos,
+                 "VSQRT uses the saturating sqrt helper");
+
+        const auto ftoi = gen.translateVU_VFTOI(inst, 4);
+        t.IsTrue(ftoi.find("__m128i res_i = ps2_vu_ftoi(src);") != std::string::npos,
+                 "VFTOI truncates and saturates on positive overflow");
+    });
+
+    tc.Run("MOVZ and MOVN move only the low 64 bits of the GPR", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+        R5900Decoder decoder;
+        // SPECIAL rs=4 rt=3 rd=2; funct 0x0A is MOVZ and 0x0B is MOVN.
+        const auto movz = gen.translateInstruction(decoder.decodeInstruction(0x1000, 0x0083100Au));
+        const auto movn = gen.translateInstruction(decoder.decodeInstruction(0x1000, 0x0083100Bu));
+        t.IsTrue(movz.find("SET_GPR_U64(ctx, 2, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVZ copies the low 64 bits");
+        t.IsTrue(movn.find("SET_GPR_U64(ctx, 2, GPR_U64(ctx, 4));") != std::string::npos,
+                 "MOVN copies the low 64 bits");
+        t.IsTrue(movz.find("SET_GPR_VEC") == std::string::npos && movn.find("SET_GPR_VEC") == std::string::npos,
+                 "MOVZ and MOVN do not write the upper 64 bits");
     });
 
     tc.Run("SYSCALL publishes its continuation before entering the runtime", [](TestCase &t) {
@@ -306,6 +340,40 @@ void register_code_generator_tests()
                  "constant MMIO SW should not go through WRITE32 address classification");
     });
 
+    tc.Run("MMIO store takes its address from register constants", [](TestCase &t) {
+        Function func;
+        func.name = "mmio_registers";
+        func.start = 0x1000;
+        func.end = 0x100C;
+        func.isRecompiled = true;
+
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeLui(0x1000, 1, 0x1000));
+        instructions.push_back(makeOri(0x1004, 1, 1, 0x2010));
+        instructions.push_back(makeSw(0x1008, 2, 1, 0));
+        instructions.back().isMmio = true;
+
+        CodeGenerator gen({}, {});
+        std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("MMIO store takes its address from register constants", generated);
+
+        t.IsTrue(generated.find("runtime->Store32(rdram, ctx, 0x10002010u, GPR_U32(ctx, 2));") != std::string::npos,
+                 "MMIO SW should use the address resolved from the registers");
+        t.IsTrue(generated.find("// MMIO") != std::string::npos, "MMIO SW should keep the // MMIO marker");
+        t.IsTrue(generated.find("// MMIO: 0x") == std::string::npos, "MMIO marker should not carry a table address");
+    });
+
+    tc.Run("MMIO load with dynamic base uses the runtime with the dynamic address", [](TestCase &t) {
+        Instruction lw = makeLw(0x1000, 2, 4, 0x10);
+        lw.isMmio = true;
+
+        CodeGenerator gen({}, {});
+        const std::string generated = gen.translateInstruction(lw);
+
+        t.IsTrue(generated.find("runtime->Load32(rdram, ctx, ADD32(GPR_U32(ctx, 4), 16))") != std::string::npos,
+                 "MMIO LW without a resolved address should call runtime->Load32 with the dynamic address");
+    });
+
     tc.Run("constant RDRAM load and store emit fast memory access", [](TestCase &t) {
         Function func;
         func.name = "rdram_access";
@@ -331,6 +399,66 @@ void register_code_generator_tests()
                  "constant RDRAM LW should not go through READ32 address classification");
         t.IsTrue(generated.find("WRITE32(ADD32(GPR_U32(ctx, 1)") == std::string::npos,
                  "constant RDRAM SW should not go through WRITE32 address classification");
+    });
+
+    tc.Run("LWU zero-extends the loaded word into a 64-bit register", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+        const std::string generated = gen.translateInstruction(makeIType(0x1000, OPCODE_LWU, 4, 2, 8));
+
+        t.IsTrue(generated.find("SET_GPR_U64(ctx, 2, (uint64_t)(uint32_t)READ32(ADD32(GPR_U32(ctx, 4), 8)));") != std::string::npos,
+                 "LWU should zero-extend the 32-bit read to 64 bits");
+    });
+
+    tc.Run("128-bit loads and stores ignore the low four address bits", [](TestCase &t) {
+        CodeGenerator gen({}, {});
+
+        const std::string lq = gen.translateInstruction(makeIType(0x1000, OPCODE_LQ, 4, 2, 8));
+        t.IsTrue(lq.find("SET_GPR_VEC(ctx, 2, READ128(((ADD32(GPR_U32(ctx, 4), 8)) & ~0xFu)));") != std::string::npos,
+                 "LQ should align the dynamic address to 16 bytes");
+
+        const std::string sq = gen.translateInstruction(makeIType(0x1000, OPCODE_SQ, 4, 2, 8));
+        t.IsTrue(sq.find("WRITE128(((ADD32(GPR_U32(ctx, 4), 8)) & ~0xFu), GPR_VEC(ctx, 2));") != std::string::npos,
+                 "SQ should align the dynamic address to 16 bytes");
+
+        const std::string lqc2 = gen.translateInstruction(makeIType(0x1000, OPCODE_LDC2, 4, 2, 8));
+        t.IsTrue(lqc2.find("ctx->vu0_vf[2] = _mm_castsi128_ps(READ128(((ADD32(GPR_U32(ctx, 4), 8)) & ~0xFu)));") != std::string::npos,
+                 "LQC2 should align the dynamic address to 16 bytes");
+
+        const std::string sqc2 = gen.translateInstruction(makeIType(0x1000, OPCODE_SDC2, 4, 2, 8));
+        t.IsTrue(sqc2.find("WRITE128(((ADD32(GPR_U32(ctx, 4), 8)) & ~0xFu), _mm_castps_si128(ctx->vu0_vf[2]));") != std::string::npos,
+                 "SQC2 should align the dynamic address to 16 bytes");
+
+        Function func;
+        func.name = "lq_constant_alignment";
+        func.start = 0x2000;
+        func.end = 0x200C;
+        func.isRecompiled = true;
+
+        std::vector<Instruction> instructions;
+        instructions.push_back(makeLui(0x2000, 1, 0x0012));
+        instructions.push_back(makeOri(0x2004, 1, 1, 0x3458));
+        instructions.push_back(makeIType(0x2008, OPCODE_LQ, 1, 3, 0));
+
+        const std::string generated = gen.generateFunction(func, instructions, false);
+        printGeneratedCode("LQ constant address is aligned to 16 bytes", generated);
+        t.IsTrue(generated.find("FAST_READ128(0x123450u)") != std::string::npos,
+                 "constant LQ address 0x123458 should resolve to the 16-byte aligned 0x123450");
+
+        Function storeFunc;
+        storeFunc.name = "sq_constant_alignment";
+        storeFunc.start = 0x2000;
+        storeFunc.end = 0x200C;
+        storeFunc.isRecompiled = true;
+
+        std::vector<Instruction> storeInstructions;
+        storeInstructions.push_back(makeLui(0x2000, 1, 0x0012));
+        storeInstructions.push_back(makeOri(0x2004, 1, 1, 0x3458));
+        storeInstructions.push_back(makeIType(0x2008, OPCODE_SQ, 1, 3, 0));
+
+        const std::string storeGenerated = gen.generateFunction(storeFunc, storeInstructions, false);
+        printGeneratedCode("SQ constant address is aligned to 16 bytes", storeGenerated);
+        t.IsTrue(storeGenerated.find("FAST_WRITE128(0x123450u") != std::string::npos,
+                 "constant SQ address 0x123458 should resolve to the 16-byte aligned 0x123450");
     });
 
     tc.Run("known GIF DMA MMIO sequence emits native kick helper", [](TestCase &t) {
@@ -1021,6 +1149,197 @@ void register_code_generator_tests()
                 t.IsTrue(ctc2Code.find("ctx->vu0_fbrst") != std::string::npos, "CTC2 register 28 should write FBRST");
                 t.IsTrue(ctc2Code.find("vu0_itop") == std::string::npos, "CTC2 register 28 must not write ITOP");
                 t.IsTrue(ctc2Code.find("Unimplemented") == std::string::npos, "CTC2 FBRST should be implemented");
+        });
+
+        tc.Run("VU0 STATUS/MAC flags are emitted only in functions that read them", [](TestCase &t) {
+            R5900Decoder decoder;
+            Function func;
+            func.name = "vu0_flags_reader";
+            func.start = 0x13f670;
+            func.end = 0x13f680;
+            func.isRecompiled = true;
+
+            const std::vector<Instruction> withCfc2 = {
+                decoder.decodeInstruction(0x13f670, 0x48c08000u), // ctc2 STATUS from rt=0
+                decoder.decodeInstruction(0x13f674, 0x4bca0e6cu), // vsub.xyz
+                decoder.decodeInstruction(0x13f678, 0x4bc25e6cu), // vsub.xyz
+                decoder.decodeInstruction(0x13f67c, 0x48428000u), // cfc2 STATUS
+            };
+            const std::vector<Instruction> withoutCfc2 = {
+                withCfc2[0], withCfc2[1], withCfc2[2],
+            };
+
+            CodeGenerator gen({}, {});
+            const std::string reader = gen.generateFunction(func, withCfc2, false);
+            t.IsTrue(reader.find("__m128 res = ps2_vu0_sub(ctx, ctx->vu0_vf[1], ctx->vu0_vf[10], 0xEu);") != std::string::npos,
+                     "VU0 op in a function that reads STATUS should update the flags");
+            t.IsTrue(reader.find("(ctx->vu0_status & 0x3Fu) | (GPR_U32(ctx, 0) & 0xFC0u)") != std::string::npos,
+                     "CTC2 STATUS should keep the live flags and write only the sticky bits");
+
+            // Same generator, no CFC2: the flag state must not leak from the previous function.
+            const std::string writer = gen.generateFunction(func, withoutCfc2, false);
+            t.IsTrue(writer.find("ps2_vu0_") == std::string::npos,
+                     "a function that does not read STATUS or MAC must not emit flag code");
+            t.IsTrue(writer.find("__m128 res = PS2_VSUB(ctx->vu0_vf[1], ctx->vu0_vf[10]);") != std::string::npos,
+                     "a function that does not read STATUS or MAC must keep the plain VSUB");
+
+            // A function that reads only MAC (cfc2 vi17) must enable the flags as well.
+            const std::vector<Instruction> macOnly = {
+                decoder.decodeInstruction(0x13f670, 0x4bca0e6cu), // vsub.xyz
+                decoder.decodeInstruction(0x13f674, 0x48428800u), // cfc2 MAC (vi17) from rt=2
+            };
+            const std::string macReader = gen.generateFunction(func, macOnly, false);
+            t.IsTrue(macReader.find("__m128 res = ps2_vu0_sub(ctx, ctx->vu0_vf[1], ctx->vu0_vf[10], 0xEu);") != std::string::npos,
+                     "a function that reads only MAC (cfc2 vi17) should emit VU0 flag updates");
+        });
+
+        tc.Run("VU0 macro ops add STATUS/MAC emulation only when enabled", [](TestCase &t) {
+            using Translate = std::string (CodeGenerator::*)(const Instruction &);
+            // Operands for rd=11 (vfs), rt=7 (vft), field 0. op is the FMAC op: 'A' add, 'S' sub,
+            // 'M' mul. For product entries op is the accumulate stage that follows the product.
+            struct Macro
+            {
+                const char *name;
+                Translate translate;
+                bool product;
+                char op;
+                std::string lhs;
+                std::string rhs;
+            };
+            const std::string vs = "ctx->vu0_vf[11]";
+            const std::string vt = "ctx->vu0_vf[7]";
+            const std::string vtf = "_mm_shuffle_ps(ctx->vu0_vf[7], ctx->vu0_vf[7], _MM_SHUFFLE(0,0,0,0))";
+            const std::string vq = "_mm_set1_ps(ctx->vu0_q)";
+            const std::string vi = "_mm_set1_ps(ctx->vu0_i)";
+            const std::string yzx = "fs_yzx";
+            const std::string zxy = "ft_zxy";
+            const std::vector<Macro> macros = {
+                {"VADD field", &CodeGenerator::translateVU_VADD_Field, false, 'A', vs, vtf},
+                {"VSUB field", &CodeGenerator::translateVU_VSUB_Field, false, 'S', vs, vtf},
+                {"VMUL field", &CodeGenerator::translateVU_VMUL_Field, false, 'M', vs, vtf},
+                {"VADD", &CodeGenerator::translateVU_VADD, false, 'A', vs, vt},
+                {"VSUB", &CodeGenerator::translateVU_VSUB, false, 'S', vs, vt},
+                {"VMUL", &CodeGenerator::translateVU_VMUL, false, 'M', vs, vt},
+                {"VMULi", &CodeGenerator::translateVU_VMULi, false, 'M', vs, vi},
+                {"VMULq", &CodeGenerator::translateVU_VMULq, false, 'M', vs, vq},
+                {"VADDq", &CodeGenerator::translateVU_VADDq, false, 'A', vs, vq},
+                {"VADDi", &CodeGenerator::translateVU_VADDi, false, 'A', vs, vi},
+                {"VSUBi", &CodeGenerator::translateVU_VSUBi, false, 'S', vs, vi},
+                {"VSUBq", &CodeGenerator::translateVU_VSUBq, false, 'S', vs, vq},
+                {"VADDA field", &CodeGenerator::translateVU_VADDA_Field, false, 'A', vs, vtf},
+                {"VSUBA field", &CodeGenerator::translateVU_VSUBA_Field, false, 'S', vs, vtf},
+                {"VMULA field", &CodeGenerator::translateVU_VMULA_Field, false, 'M', vs, vtf},
+                {"VADDA", &CodeGenerator::translateVU_VADDA, false, 'A', vs, vt},
+                {"VADDAq", &CodeGenerator::translateVU_VADDAq, false, 'A', vs, vq},
+                {"VADDAi", &CodeGenerator::translateVU_VADDAi, false, 'A', vs, vi},
+                {"VSUBA", &CodeGenerator::translateVU_VSUBA, false, 'S', vs, vt},
+                {"VSUBAq", &CodeGenerator::translateVU_VSUBAq, false, 'S', vs, vq},
+                {"VSUBAi", &CodeGenerator::translateVU_VSUBAi, false, 'S', vs, vi},
+                {"VMULA", &CodeGenerator::translateVU_VMULA, false, 'M', vs, vt},
+                {"VMULAq", &CodeGenerator::translateVU_VMULAq, false, 'M', vs, vq},
+                {"VMULAi", &CodeGenerator::translateVU_VMULAi, false, 'M', vs, vi},
+                {"VOPMULA", &CodeGenerator::translateVU_VOPMULA, false, 'M', yzx, zxy},
+                {"VMADD field", &CodeGenerator::translateVU_VMADD_Field, true, 'A', vs, vtf},
+                {"VMSUB field", &CodeGenerator::translateVU_VMSUB_Field, true, 'S', vs, vtf},
+                {"VMADD", &CodeGenerator::translateVU_VMADD, true, 'A', vs, vt},
+                {"VMADDq", &CodeGenerator::translateVU_VMADDq, true, 'A', vs, vq},
+                {"VMADDi", &CodeGenerator::translateVU_VMADDi, true, 'A', vs, vi},
+                {"VMSUB", &CodeGenerator::translateVU_VMSUB, true, 'S', vs, vt},
+                {"VMSUBq", &CodeGenerator::translateVU_VMSUBq, true, 'S', vs, vq},
+                {"VMSUBi", &CodeGenerator::translateVU_VMSUBi, true, 'S', vs, vi},
+                {"VOPMSUB", &CodeGenerator::translateVU_VOPMSUB, true, 'S', yzx, zxy},
+                {"VMADDA field", &CodeGenerator::translateVU_VMADDA_Field, true, 'A', vs, vtf},
+                {"VMSUBA field", &CodeGenerator::translateVU_VMSUBA_Field, true, 'S', vs, vtf},
+                {"VMADDA", &CodeGenerator::translateVU_VMADDA, true, 'A', vs, vt},
+                {"VMADDAq", &CodeGenerator::translateVU_VMADDAq, true, 'A', vs, vq},
+                {"VMADDAi", &CodeGenerator::translateVU_VMADDAi, true, 'A', vs, vi},
+                {"VMSUBA", &CodeGenerator::translateVU_VMSUBA, true, 'S', vs, vt},
+                {"VMSUBAq", &CodeGenerator::translateVU_VMSUBAq, true, 'S', vs, vq},
+                {"VMSUBAi", &CodeGenerator::translateVU_VMSUBAi, true, 'S', vs, vi},
+            };
+            const auto opName = [](char op) { return op == 'A' ? "add" : (op == 'S' ? "sub" : "mul"); };
+            const auto plainName = [](char op) { return op == 'A' ? "PS2_VADD" : (op == 'S' ? "PS2_VSUB" : "PS2_VMUL"); };
+
+            Instruction inst{};
+            inst.rt = 7;
+            inst.rd = 11;
+            inst.sa = 3;
+            inst.function = 0;
+            inst.vectorInfo.vectorField = 0xE;
+
+            CodeGenerator gen({}, {});
+            gen.m_emitVu0Flags = true;
+            for (const Macro &m : macros)
+            {
+                const std::string code = (gen.*m.translate)(inst);
+                const std::string label = m.name;
+                if (m.product)
+                {
+                    t.IsTrue(code.find("__m128 mul_res = ps2_vu0_product(ctx, " + m.lhs + ", " + m.rhs + ", 0xEu);") != std::string::npos,
+                             (label + " should use the flagged product helper").c_str());
+                    t.IsTrue(code.find(std::string("__m128 res = ps2_vu0_") + opName(m.op) + "(ctx, ctx->vu0_acc, mul_res, 0xEu);") != std::string::npos,
+                             (label + " should accumulate with the flagged helper").c_str());
+                }
+                else
+                {
+                    t.IsTrue(code.find(std::string("__m128 res = ps2_vu0_") + opName(m.op) + "(ctx, " + m.lhs + ", " + m.rhs + ", 0xEu);") != std::string::npos,
+                             (label + " should call the flagged helper").c_str());
+                }
+            }
+
+            // Exact strings with flags enabled: the flagged helper replaces the expression in place.
+            t.Equals(gen.translateVU_VADD(inst),
+                     std::string("{ __m128 res = ps2_vu0_add(ctx, ctx->vu0_vf[11], ctx->vu0_vf[7], 0xEu); "
+                                 "__m128i mask = _mm_set_epi32(0, -1, -1, -1); "
+                                 "ctx->vu0_vf[3] = PS2_VBLEND(ctx->vu0_vf[3], res, _mm_castsi128_ps(mask)); }"),
+                     "VADD should call the flagged add helper in place of PS2_VADD");
+            t.Equals(gen.translateVU_VMADD(inst),
+                     std::string("{ __m128 mul_res = ps2_vu0_product(ctx, ctx->vu0_vf[11], ctx->vu0_vf[7], 0xEu); "
+                                 "__m128 res = ps2_vu0_add(ctx, ctx->vu0_acc, mul_res, 0xEu); "
+                                 "__m128i mask = _mm_set_epi32(0, -1, -1, -1); "
+                                 "ctx->vu0_vf[3] = _mm_blendv_ps(ctx->vu0_vf[3], res, _mm_castsi128_ps(mask)); }"),
+                     "VMADD should use the flagged product for the multiply and the flagged add for the accumulate");
+
+            t.Equals(gen.translateVU_VDIV(inst),
+                     std::string("{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[11], ctx->vu0_vf[11], _MM_SHUFFLE(0,0,0,0))); "
+                                 "float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[7], ctx->vu0_vf[7], _MM_SHUFFLE(0,0,0,0))); "
+                                 "ctx->vu0_q = ps2_fpu_div_s(fs, ft, nullptr); "
+                                 "ps2_vu0_update_div_flags(ctx, (ft == 0.0f) ? ((fs == 0.0f) ? 0x10u : 0x20u) : 0u); }"),
+                     "VDIV should set I (0x10) for 0/0 and D (0x20) for x/0 when enabled");
+            t.Equals(gen.translateVU_VSQRT(inst),
+                     std::string("{ float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[7], ctx->vu0_vf[7], _MM_SHUFFLE(0,0,0,0))); "
+                                 "ctx->vu0_q = ps2_fpu_sqrt_s(ft); "
+                                 "ps2_vu0_update_div_flags(ctx, (ft < 0.0f) ? 0x10u : 0u); }"),
+                     "VSQRT should update the divide flags when enabled");
+            t.Equals(gen.translateVU_VRSQRT(inst),
+                     std::string("{ float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[11], ctx->vu0_vf[11], _MM_SHUFFLE(0,0,0,0))); "
+                                 "float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[7], ctx->vu0_vf[7], _MM_SHUFFLE(0,0,0,0))); "
+                                 "ctx->vu0_q = ps2_fpu_rsqrt_s(fs, std::fabs(ft), nullptr); "
+                                 "ps2_vu0_update_div_flags(ctx, (ft == 0.0f) ? ((fs == 0.0f) ? 0x10u : 0x20u) : ((ft < 0.0f) ? 0x10u : 0u)); }"),
+                     "VRSQRT should update the divide flags when enabled");
+
+            gen.m_emitVu0Flags = false;
+            for (const Macro &m : macros)
+            {
+                const std::string code = (gen.*m.translate)(inst);
+                const std::string label = m.name;
+                if (m.product)
+                {
+                    t.IsTrue(code.find("__m128 mul_res = PS2_VMUL(" + m.lhs + ", " + m.rhs + ");") != std::string::npos,
+                             (label + " should keep the plain product when disabled").c_str());
+                    t.IsTrue(code.find(std::string("__m128 res = ") + plainName(m.op) + "(ctx->vu0_acc, mul_res);") != std::string::npos,
+                             (label + " should keep the plain accumulate when disabled").c_str());
+                }
+                else
+                {
+                    t.IsTrue(code.find(std::string("__m128 res = ") + plainName(m.op) + "(" + m.lhs + ", " + m.rhs + ");") != std::string::npos,
+                             (label + " should keep the plain expression when disabled").c_str());
+                }
+                t.IsTrue(code.find("ps2_vu0_") == std::string::npos,
+                         (label + " must not emit flag code when disabled").c_str());
+            }
+            t.IsTrue(gen.translateVU_VDIV(inst).find("ps2_vu0_") == std::string::npos,
+                     "VDIV must not emit flag code when disabled");
         });
 
         tc.Run("scalar logical immediates emit low64 operations", [](TestCase &t) {

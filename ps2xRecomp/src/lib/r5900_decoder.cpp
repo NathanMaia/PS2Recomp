@@ -82,7 +82,6 @@ namespace ps2recomp
         inst.mmiFunction = 0;
         inst.pmfhlVariation = 0;
         inst.vuFunction = 0;
-        inst.mmioAddress = 0;
 
         inst.vectorInfo.isVector = false;
         inst.vectorInfo.usesQReg = false;

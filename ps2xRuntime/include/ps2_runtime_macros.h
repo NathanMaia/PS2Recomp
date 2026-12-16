@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <cfloat>
 #include <bit>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -681,6 +682,134 @@ static inline int32_t ps2_fpu_cvt_w_s(float a)
         return (bits & 0x80000000u) ? INT32_MIN : INT32_MAX;
     }
     return static_cast<int32_t>(a);
+}
+
+// VU0 macro-mode flags. MAC: Z 0-3, S 4-7, U 8-11, O 12-15, with x=8, y=4, z=2, w=1 in each
+// nibble (same bits as the dest mask). STATUS: Z,S,U,O 0-3, I 4, D 5, sticky copies 6-11.
+static inline uint32_t ps2_vu0_current_flags(uint32_t mac)
+{
+    return ((mac & 0x000Fu) ? 1u : 0u) | ((mac & 0x00F0u) ? 2u : 0u) |
+           ((mac & 0x0F00u) ? 4u : 0u) | ((mac & 0xF000u) ? 8u : 0u);
+}
+
+static inline void ps2_vu0_set_fmac_flags(R5900Context *ctx, uint32_t mac)
+{
+    ctx->vu0_mac_flags = mac;
+    const uint32_t current = ps2_vu0_current_flags(mac);
+    ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0x0FF0u) | current | (current << 6));
+}
+
+// The VU has no denormals, infinities or NaNs: exponent 0 reads as a signed zero and
+// exponent 255 as +-FLT_MAX.
+static inline __m128 ps2_vu0_operand(__m128 value)
+{
+    const __m128i bits = _mm_castps_si128(value);
+    const __m128i expMask = _mm_set1_epi32(0x7F800000);
+    const __m128i exponent = _mm_and_si128(bits, expMask);
+    const __m128i sign = _mm_and_si128(bits, _mm_set1_epi32(INT32_MIN));
+    const __m128i flushed = _mm_blendv_epi8(bits, sign, _mm_cmpeq_epi32(exponent, _mm_setzero_si128()));
+    const __m128i maxValue = _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_castsi128_ps(_mm_blendv_epi8(flushed, maxValue, _mm_cmpeq_epi32(exponent, expMask)));
+}
+
+// One FMAC stage computed in double, which classifies zero, underflow and overflow from the
+// exact result and rounds to float like the single-precision operation. Returns the VU value
+// and the MAC flags of the dest lanes.
+template <typename Op>
+static inline __m128 ps2_vu0_fmac(__m128 a, __m128 b, uint32_t dest, uint32_t &mac, Op op)
+{
+    const __m128 lhs = ps2_vu0_operand(a);
+    const __m128 rhs = ps2_vu0_operand(b);
+    const __m128d xy = op(_mm_cvtps_pd(lhs), _mm_cvtps_pd(rhs));
+    const __m128d zw = op(_mm_cvtps_pd(_mm_movehl_ps(lhs, lhs)), _mm_cvtps_pd(_mm_movehl_ps(rhs, rhs)));
+
+    const __m128d magnitudeMask = _mm_castsi128_pd(_mm_set1_epi64x(0x7FFFFFFFFFFFFFFFll));
+    const __m128d magXy = _mm_and_pd(xy, magnitudeMask);
+    const __m128d magZw = _mm_and_pd(zw, magnitudeMask);
+    // Narrows the 64-bit lane masks of both halves into one x,y,z,w mask.
+    const auto narrow = [](__m128d lo, __m128d hi)
+    { return _mm_castps_si128(_mm_shuffle_ps(_mm_castpd_ps(lo), _mm_castpd_ps(hi), _MM_SHUFFLE(2, 0, 2, 0))); };
+    const __m128d fltMin = _mm_set1_pd(FLT_MIN);
+    const __m128d fltMax = _mm_set1_pd(FLT_MAX);
+    const __m128i tiny = narrow(_mm_cmplt_pd(magXy, fltMin), _mm_cmplt_pd(magZw, fltMin)); // includes zero
+    const __m128i zero = narrow(_mm_cmpeq_pd(magXy, _mm_setzero_pd()), _mm_cmpeq_pd(magZw, _mm_setzero_pd()));
+    const __m128i over = narrow(_mm_cmpgt_pd(magXy, fltMax), _mm_cmpgt_pd(magZw, fltMax));
+
+    const __m128i rounded = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(xy), _mm_cvtpd_ps(zw)));
+    const __m128i sign = _mm_and_si128(rounded, _mm_set1_epi32(INT32_MIN));
+    __m128i result = _mm_blendv_epi8(rounded, sign, tiny);
+    result = _mm_blendv_epi8(result, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF)), over);
+
+    // Lane 0 is x: reverse the lanes so movemask yields the MAC nibble order.
+    const auto nibble = [dest](__m128i v)
+    { return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_shuffle_epi32(v, _MM_SHUFFLE(0, 1, 2, 3))))) & dest; };
+    mac = nibble(tiny) | (nibble(rounded) << 4) | (nibble(_mm_andnot_si128(zero, tiny)) << 8) | (nibble(over) << 12);
+    return _mm_castsi128_ps(result);
+}
+
+// Double sum rounded toward zero, as the VU truncates: nearest rounding would flag overflow
+// on FLT_MAX plus a tiny value. Two-sum yields the rounding error; when it opposes the sum,
+// the sum was rounded away from zero and steps one ulp back (the all-ones mask adds -1).
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(precise, on, push)
+#endif
+static inline __m128d ps2_vu0_add_toward_zero(__m128d x, __m128d y)
+{
+    const __m128d sum = _mm_add_pd(x, y);
+    const __m128d yPart = _mm_sub_pd(sum, x);
+    const __m128d error = _mm_add_pd(_mm_sub_pd(x, _mm_sub_pd(sum, yPart)), _mm_sub_pd(y, yPart));
+    const __m128d away = _mm_cmplt_pd(_mm_mul_pd(error, sum), _mm_setzero_pd());
+    return _mm_castsi128_pd(_mm_add_epi64(_mm_castpd_si128(sum), _mm_castpd_si128(away)));
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(pop)
+#endif
+
+static inline __m128 ps2_vu0_add(R5900Context *ctx, __m128 a, __m128 b, uint32_t dest)
+{
+    uint32_t mac = 0;
+    const __m128 result = ps2_vu0_fmac(a, b, dest, mac, [](__m128d x, __m128d y) { return ps2_vu0_add_toward_zero(x, y); });
+    ps2_vu0_set_fmac_flags(ctx, mac);
+    return result;
+}
+
+static inline __m128 ps2_vu0_sub(R5900Context *ctx, __m128 a, __m128 b, uint32_t dest)
+{
+    uint32_t mac = 0;
+    const __m128 result = ps2_vu0_fmac(a, b, dest, mac, [](__m128d x, __m128d y) { return ps2_vu0_add_toward_zero(x, _mm_xor_pd(y, _mm_set1_pd(-0.0))); });
+    ps2_vu0_set_fmac_flags(ctx, mac);
+    return result;
+}
+
+static inline __m128 ps2_vu0_mul(R5900Context *ctx, __m128 a, __m128 b, uint32_t dest)
+{
+    uint32_t mac = 0;
+    const __m128 result = ps2_vu0_fmac(a, b, dest, mac, [](__m128d x, __m128d y) { return _mm_mul_pd(x, y); });
+    ps2_vu0_set_fmac_flags(ctx, mac);
+    return result;
+}
+
+// First stage of MADD/MSUB/OPMSUB: the product saturates before the add and raises only
+// sticky flags, as on VU1.
+static inline __m128 ps2_vu0_product(R5900Context *ctx, __m128 a, __m128 b, uint32_t dest)
+{
+    uint32_t mac = 0;
+    const __m128 result = ps2_vu0_fmac(a, b, dest, mac, [](__m128d x, __m128d y) { return _mm_mul_pd(x, y); });
+    ctx->vu0_status = static_cast<uint16_t>(ctx->vu0_status | (ps2_vu0_current_flags(mac) << 6));
+    return result;
+}
+
+// VDIV/VSQRT/VRSQRT own I (bit 4), D (bit 5) and their sticky copies.
+static inline void ps2_vu0_update_div_flags(R5900Context *ctx, uint32_t divFlags)
+{
+    ctx->vu0_status = static_cast<uint16_t>((ctx->vu0_status & 0x0FCFu) | divFlags | (divFlags << 6));
+}
+
+// VFTOI truncates and saturates; cvttps alone yields INT_MIN on positive overflow.
+static inline __m128i ps2_vu_ftoi(__m128 value)
+{
+    const __m128i positiveOverflow = _mm_cmpgt_epi32(_mm_castps_si128(value), _mm_set1_epi32(0x4EFFFFFF));
+    return _mm_xor_si128(_mm_cvttps_epi32(value), positiveOverflow);
 }
 
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)

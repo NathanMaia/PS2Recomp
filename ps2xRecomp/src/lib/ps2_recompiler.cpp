@@ -1972,11 +1972,9 @@ namespace ps2recomp
 
                 Instruction inst = m_decoder->decodeInstruction(address, rawInstruction, !m_config.lowMemoryMode);
 
-                auto mmioIt = m_config.mmioByInstructionAddress.find(address);
-                if (mmioIt != m_config.mmioByInstructionAddress.end())
+                if (m_config.mmioByInstructionAddress.contains(address))
                 {
                     inst.isMmio = true;
-                    inst.mmioAddress = mmioIt->second;
                 }
 
                 instructions.push_back(inst);

@@ -44,7 +44,6 @@ namespace ps2recomp
         uint8_t vuFunction;     // For VU instructions
 
         bool isMmio = false;
-        uint32_t mmioAddress = 0;
         std::string disassembly;
 
         struct
@@ -73,7 +72,7 @@ namespace ps2recomp
                         immediate(0), simmediate(0), target(0), raw(0),
                         isMMI(false), isVU(false), isBranch(false), isJump(false), isCall(false),
                         isReturn(false), hasDelaySlot(false), isMultimedia(false), isStore(false), isLoad(false),
-                        mmiType(0), mmiFunction(0), pmfhlVariation(0), vuFunction(0), isMmio(false), mmioAddress(0)
+                        mmiType(0), mmiFunction(0), pmfhlVariation(0), vuFunction(0), isMmio(false)
         {
             vectorInfo = {};
             modificationInfo = {};

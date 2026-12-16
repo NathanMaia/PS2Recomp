@@ -40,6 +40,12 @@ namespace ps2recomp
         std::stringstream ss;
         cg.m_currentFunctionName = function.name;
 
+        // VU0 ops only pay for STATUS/MAC emulation where the function reads those registers.
+        cg.m_emitVu0Flags = std::any_of(instructions.begin(), instructions.end(), [](const Instruction &inst) {
+            return inst.opcode == OPCODE_COP2 && inst.rs == COP2_CFC2 &&
+                   (inst.rd == VU0_CR_STATUS || inst.rd == VU0_CR_MAC);
+        });
+
         if (useHeaders)
         {
             ss << "#include <stdexcept>\n";
@@ -206,7 +212,7 @@ namespace ps2recomp
                     ss << "    " << cg.translateInstruction(inst, memoryHint);
                     if (inst.isMmio)
                     {
-                        ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;
+                        ss << " // MMIO";
                     }
                     ss << "\n";
 

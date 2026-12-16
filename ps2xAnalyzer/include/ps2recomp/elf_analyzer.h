@@ -59,6 +59,7 @@ namespace ps2recomp
 
     public:
         static std::vector<JumpTable> detectJumpTablesForHeuristics(const std::vector<Instruction> &instructions, const std::vector<Section> &sections, const std::function<bool(uint32_t, uint32_t &)> &readWord);
+        static std::unordered_map<uint32_t, uint32_t> detectMmioAccessesForHeuristics(const std::vector<Instruction> &instructions);
         static std::unordered_set<std::string> findRecursiveFunctionsForHeuristics(const std::unordered_map<std::string, std::vector<std::string>> &callGraph);
 
     private:
