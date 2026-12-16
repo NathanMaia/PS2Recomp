@@ -28,8 +28,8 @@ extern thread_local uint64_t t_ps2Vu1GifSeq;
 extern thread_local bool t_ps2Vu1DirectGif;
 extern void ps2FlushVu1AndGif(bool syncStopBits = true);
 extern std::vector<uint8_t> ps2AcquireVif1Buffer();
-extern bool ps2EnqueueVif1Packet(std::vector<uint8_t> &&data);
-extern bool ps2EnqueueVif1Bytes(const uint8_t *data, uint32_t sizeBytes);
+extern bool ps2EnqueueVif1Packet(const PS2Memory *memory, std::vector<uint8_t> &&data);
+extern bool ps2EnqueueVif1Bytes(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes);
 
 namespace
 {
@@ -1855,7 +1855,7 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            if (!ps2EnqueueVif1Packet(std::move(p.chainData)))
+            if (!ps2EnqueueVif1Packet(this, std::move(p.chainData)))
                 processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
@@ -1883,7 +1883,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    if (!ps2EnqueueVif1Bytes(m_scratchpad + srcPhys, chunk))
+                    if (!ps2EnqueueVif1Bytes(this, m_scratchpad + srcPhys, chunk))
                         processVIF1Data(m_scratchpad + srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;
@@ -1901,7 +1901,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    if (!ps2EnqueueVif1Bytes(m_rdram + srcPhys, chunk))
+                    if (!ps2EnqueueVif1Bytes(this, m_rdram + srcPhys, chunk))
                         processVIF1Data(srcPhys, chunk);
                     bytesLeft -= chunk;
                     srcPhys += chunk;

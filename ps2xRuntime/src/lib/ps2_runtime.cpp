@@ -576,6 +576,8 @@ void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
     m_debugUiUserData = userData;
 }
 
+void ps2ReleaseVu1Stage(const PS2Memory *memory);
+
 PS2Runtime::~PS2Runtime()
 {
     try
@@ -583,6 +585,8 @@ PS2Runtime::~PS2Runtime()
         requestStop();
         // The drive worker posts into m_eeScheduler, so it must finish before the scheduler goes.
         ps2_stubs::cdDriveQuiesce();
+        // The VU1 stage's callbacks point into this runtime, so detach them before it goes.
+        ps2ReleaseVu1Stage(&m_memory);
         // The audio callback renders from the IOP subsystem.
         ps2_native_iop::stopAudio();
         m_iopSubsystem.reset();
@@ -681,8 +685,10 @@ namespace
 
         static constexpr uint32_t kFlushAll = 0xFFFFFFFFu;
 
-        void configure(Executor exec, Vif1Runner vif1Runner, GifDrainer drainGif, CtxGetter getCtx)
+        void configure(const PS2Memory *memory, Executor exec, Vif1Runner vif1Runner, GifDrainer drainGif, CtxGetter getCtx)
         {
+            stop();
+            m_memory = memory;
             m_exec = std::move(exec);
             m_vif1Runner = std::move(vif1Runner);
             m_drainGif = std::move(drainGif);
@@ -703,8 +709,55 @@ namespace
             m_worker = std::thread([this] { run(); });
         }
 
-        bool enqueueVif1Owned(std::vector<uint8_t> &&data)
+        void stop()
         {
+            if (!async())
+            {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stop = true;
+                m_pendingVif1.clear();
+                m_pendingBytes = 0u;
+                updateMaxDrainSeqLocked();
+            }
+            m_work.notify_all();
+            m_room.notify_all();
+            m_done.notify_all();
+            if (m_worker.joinable())
+            {
+                m_worker.join();
+            }
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_async.store(false, std::memory_order_release);
+            g_ps2Vu1StageAsync.store(false, std::memory_order_release);
+            m_stop = false;
+            m_stopBitsCtx = nullptr;
+            m_stopBitsDirty = false;
+        }
+
+        // Detaches the stage from the runtime that configured it (no-op for other memories).
+        void release(const PS2Memory *memory)
+        {
+            if (memory != m_memory)
+            {
+                return;
+            }
+            stop();
+            m_memory = nullptr;
+            m_exec = nullptr;
+            m_vif1Runner = nullptr;
+            m_drainGif = nullptr;
+            m_getCtx = nullptr;
+        }
+
+        bool enqueueVif1Owned(const PS2Memory *memory, std::vector<uint8_t> &&data)
+        {
+            if (memory != m_memory)
+            {
+                return false;
+            }
             if (!async() || t_ps2Vu1GifSeq != 0u)
             {
                 return false;
@@ -742,6 +795,14 @@ namespace
                             std::memory_order_relaxed);
                     }
                 }
+                if (m_stop)
+                {
+                    return true;
+                }
+                if (!m_async.load(std::memory_order_relaxed))
+                {
+                    return false;
+                }
                 applyPendingStopBitsLocked();
                 const uint64_t seq = g_ps2GifNextSeq.fetch_add(1u, std::memory_order_relaxed);
                 m_pendingBytes += pktSize;
@@ -764,8 +825,12 @@ namespace
             return buf;
         }
 
-        bool enqueueVif1Copy(const uint8_t *data, uint32_t sizeBytes)
+        bool enqueueVif1Copy(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes)
         {
+            if (memory != m_memory)
+            {
+                return false;
+            }
             if (!async() || t_ps2Vu1GifSeq != 0u)
             {
                 return false;
@@ -785,7 +850,7 @@ namespace
             }
             buf.resize(sizeBytes);
             std::memcpy(buf.data(), data, sizeBytes);
-            return enqueueVif1Owned(std::move(buf));
+            return enqueueVif1Owned(memory, std::move(buf));
         }
 
         void runMscalOrMscnt(R5900Context *ctx, uint32_t startPc, uint32_t top, uint32_t itop, bool resume)
@@ -996,6 +1061,7 @@ namespace
         Vif1Runner m_vif1Runner;
         GifDrainer m_drainGif;
         CtxGetter m_getCtx;
+        const PS2Memory *m_memory = nullptr;
         std::mutex m_mutex;
         std::condition_variable m_work;
         std::condition_variable m_room;
@@ -1076,14 +1142,19 @@ std::vector<uint8_t> ps2AcquireVif1Buffer()
     return vu1Stage().acquireBuffer();
 }
 
-bool ps2EnqueueVif1Packet(std::vector<uint8_t> &&data)
+bool ps2EnqueueVif1Packet(const PS2Memory *memory, std::vector<uint8_t> &&data)
 {
-    return vu1Stage().enqueueVif1Owned(std::move(data));
+    return vu1Stage().enqueueVif1Owned(memory, std::move(data));
 }
 
-bool ps2EnqueueVif1Bytes(const uint8_t *data, uint32_t sizeBytes)
+bool ps2EnqueueVif1Bytes(const PS2Memory *memory, const uint8_t *data, uint32_t sizeBytes)
 {
-    return vu1Stage().enqueueVif1Copy(data, sizeBytes);
+    return vu1Stage().enqueueVif1Copy(memory, data, sizeBytes);
+}
+
+void ps2ReleaseVu1Stage(const PS2Memory *memory)
+{
+    vu1Stage().release(memory);
 }
 
 bool PS2Runtime::syncCoreSubsystems()
@@ -1128,6 +1199,7 @@ bool PS2Runtime::syncCoreSubsystems()
                (m_vu1.state().stoppedByT ? 0x0400u : 0u);
     };
     vu1Stage().configure(
+        &m_memory,
         runVu1Job,
         [this](const uint8_t *data, uint32_t sizeBytes) { m_memory.processVIF1Data(data, sizeBytes); },
         [this]() { m_gifArbiter.drain(); },
