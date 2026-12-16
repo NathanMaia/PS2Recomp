@@ -317,6 +317,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.clear();
+        m_hostTasks.clear();
         m_pendingEventCount.store(0u, std::memory_order_release);
         m_deadlines.clear();
         m_pendingInvocations.clear();
@@ -818,6 +819,18 @@ void EeScheduler::postEvent(EeEvent event)
     {
         std::lock_guard lock(m_eventMutex);
         m_events.push_back(event);
+        m_pendingEventCount.fetch_add(1u, std::memory_order_release);
+        m_checkpointPending.store(true, std::memory_order_release);
+    }
+    m_eventCv.notify_one();
+}
+
+void EeScheduler::postHostCompletion(std::function<void()> task)
+{
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_hostTasks.push_back(std::move(task));
+        m_events.push_back(EeEvent{EeEventType::HostTask, 0, 0});
         m_pendingEventCount.fetch_add(1u, std::memory_order_release);
         m_checkpointPending.store(true, std::memory_order_release);
     }
@@ -2825,6 +2838,23 @@ void EeScheduler::processEvent(const EeEvent &event)
     case EeEventType::ExternalWake:
         completeExternalWait(event.id, event.value, KE_OK);
         break;
+    case EeEventType::HostTask:
+    {
+        std::function<void()> task;
+        {
+            std::lock_guard lock(m_eventMutex);
+            if (!m_hostTasks.empty())
+            {
+                task = std::move(m_hostTasks.front());
+                m_hostTasks.pop_front();
+            }
+        }
+        if (task)
+        {
+            task();
+        }
+        break;
+    }
     case EeEventType::VBlankEnd:
         dispatchIrq(false, 3u);
         {

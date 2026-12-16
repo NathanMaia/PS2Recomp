@@ -9,6 +9,7 @@
 #include "runtime/ee_scheduler.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
+#include "Kernel/Stubs/CD.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
@@ -580,6 +581,8 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        // The drive worker posts into m_eeScheduler, so it must finish before the scheduler goes.
+        ps2_stubs::cdDriveQuiesce();
         // The audio callback renders from the IOP subsystem.
         ps2_native_iop::stopAudio();
         m_iopSubsystem.reset();

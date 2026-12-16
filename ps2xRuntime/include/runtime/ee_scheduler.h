@@ -244,6 +244,7 @@ enum class EeEventType : uint8_t
     Dmac,
     ExternalWake,
     Alarm,
+    HostTask,
 };
 
 struct EeEvent
@@ -293,6 +294,10 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    // Host work that completes later (e.g. a disk read) hands its completion
+    // here, from any thread. The task then runs on the executor between guest
+    // turns.
+    void postHostCompletion(std::function<void()> task);
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     [[nodiscard]] bool checkpointDueFast(uint32_t cycles = kGeneratedCheckpointCycles) noexcept
     {
@@ -584,6 +589,8 @@ private:
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
     std::deque<EeEvent> m_events;
+    // Completion tasks for HostTask events, in the same FIFO order.
+    std::deque<std::function<void()>> m_hostTasks;
     // Nonzero while m_events has anything in it. The post-dispatch pump's
     // tail used to take m_eventMutex to ask m_events.empty(); at the movie
     // thread's ~4M pumps a second that mutex pair was measurable, and the
