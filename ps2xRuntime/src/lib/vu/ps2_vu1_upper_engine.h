@@ -74,16 +74,16 @@ PS2_VU_FORCE_INLINE float normalizeResult(float value, uint32_t &laneFlags)
     return value;
 }
 
-PS2_VU_FORCE_INLINE uint8_t normalizeFmacExactResult(float &value, long double exactResult)
+PS2_VU_FORCE_INLINE uint8_t normalizeFmacExactResult(float &value, double exactResult)
 {
     const bool negative = std::signbit(exactResult);
-    const long double magnitude = std::fabs(exactResult);
-    const long double maximum = static_cast<long double>(std::numeric_limits<float>::max());
-    const long double minimum = static_cast<long double>(std::numeric_limits<float>::min());
+    const double magnitude = std::fabs(exactResult);
+    const double maximum = static_cast<double>(std::numeric_limits<float>::max());
+    const double minimum = static_cast<double>(std::numeric_limits<float>::min());
     uint8_t flags = negative ? 0x2u : 0u;
 
     uint32_t bits = negative ? 0x80000000u : 0u;
-    if (magnitude == 0.0L)
+    if (magnitude == 0.0)
     {
         flags |= 0x1u;
         std::memcpy(&value, &bits, sizeof(value));
@@ -104,7 +104,7 @@ PS2_VU_FORCE_INLINE uint8_t normalizeFmacExactResult(float &value, long double e
 }
 
 template <class Inputs>
-PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &in, uint32_t component, long double &result)
+PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &in, uint32_t component, double &result)
 {
     const uint32_t upper = instr;
     const uint8_t op = static_cast<uint8_t>(upper & 0x3Fu);
@@ -114,7 +114,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
 
     const auto operand = [&](float value) PS2_VU_INLINE_LAMBDA
     {
-        return static_cast<long double>(normalizeOperand(value));
+        return static_cast<double>(normalizeOperand(value));
     };
     const auto vs = [&](uint32_t lane) PS2_VU_INLINE_LAMBDA
     {
@@ -129,8 +129,8 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
         return operand(in.acc(lane));
     };
 
-    const long double q = operand(in.q());
-    const long double i = operand(in.i());
+    const double q = operand(in.q());
+    const double i = operand(in.i());
 
     if (op < 0x3Cu)
     {
@@ -198,7 +198,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
                 static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
                 static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
                 result = component == 3u
-                             ? 0.0L
+                             ? 0.0
                              : acc(component) - vs(left[component]) * vt(right[component]);
                 break;
             }
@@ -273,7 +273,7 @@ PS2_VU_FORCE_INLINE bool calculateFmacExactResult(uint32_t instr, const Inputs &
             static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
             static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
             result = component == 3u
-                         ? 0.0L
+                         ? 0.0
                          : vs(left[component]) * vt(right[component]);
             break;
         }
@@ -310,7 +310,7 @@ PS2_VU_FORCE_INLINE void normalizeFmacResult(uint32_t instr, const Inputs &in, f
             continue;
         }
 
-        long double exactResult = 0.0L;
+        double exactResult = 0.0;
         if (calculateFmacExactResult(instr, in, component, exactResult))
         {
             laneFlags[component] = normalizeFmacExactResult(result[component], exactResult);
@@ -379,7 +379,7 @@ PS2_VU_FORCE_INLINE uint32_t calculateFmacProductSticky(uint32_t instr, const In
             extraSticky |= (productBits >> 30u) & 2u;
             continue;
         }
-        const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
+        const double exactProduct = static_cast<double>(left) * static_cast<double>(right);
         const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
         // Product-sum instructions report Z/S/U/O from the add/subtract result
         // as current flags, while every product condition accumulates into the
