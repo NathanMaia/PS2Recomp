@@ -10,6 +10,7 @@
 extern "C"
 {
 #include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
 #include <libavutil/error.h>
 #include <libavutil/log.h>
 #include <libswscale/swscale.h>
@@ -267,6 +268,8 @@ namespace ps2_stubs
                 m_swsWidth = 0;
                 m_swsHeight = 0;
                 m_swsFormat = AV_PIX_FMT_NONE;
+                m_swsColorspace = AVCOL_SPC_UNSPECIFIED;
+                m_swsColorRange = AVCOL_RANGE_UNSPECIFIED;
                 m_initialized = false;
                 m_drained = false;
             }
@@ -414,10 +417,14 @@ namespace ps2_stubs
                     return false;
                 }
 
+                const AVColorSpace colorSpace = m_frame->colorspace;
+                const AVColorRange colorRange = m_frame->color_range;
                 if (!m_swsCtx ||
                     m_swsWidth != width ||
                     m_swsHeight != height ||
-                    m_swsFormat != srcFormat)
+                    m_swsFormat != srcFormat ||
+                    m_swsColorspace != colorSpace ||
+                    m_swsColorRange != colorRange)
                 {
                     if (m_swsCtx)
                     {
@@ -431,7 +438,7 @@ namespace ps2_stubs
                         width,
                         height,
                         AV_PIX_FMT_RGBA,
-                        SWS_BILINEAR,
+                        SWS_BICUBIC | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND,
                         nullptr,
                         nullptr,
                         nullptr);
@@ -440,9 +447,19 @@ namespace ps2_stubs
                         std::cerr << "[MPEG] failed to create FFmpeg scaler." << std::endl;
                         return false;
                     }
+                    const int swsCs =
+                        (colorSpace == AVCOL_SPC_BT709) ? SWS_CS_ITU709
+                        : (colorSpace == AVCOL_SPC_BT470BG) ? SWS_CS_ITU601
+                        : SWS_CS_SMPTE170M;
+                    const int srcRange = (colorRange == AVCOL_RANGE_JPEG) ? 1 : 0;
+                    const int *invTable = sws_getCoefficients(swsCs);
+                    const int *table = sws_getCoefficients(SWS_CS_DEFAULT);
+                    sws_setColorspaceDetails(m_swsCtx, invTable, srcRange, table, 1, 0, 1 << 16, 1 << 16);
                     m_swsWidth = width;
                     m_swsHeight = height;
                     m_swsFormat = srcFormat;
+                    m_swsColorspace = colorSpace;
+                    m_swsColorRange = colorRange;
                 }
 
                 MpegDecodedFrame decoded;
@@ -482,8 +499,339 @@ namespace ps2_stubs
             int m_swsWidth = 0;
             int m_swsHeight = 0;
             AVPixelFormat m_swsFormat = AV_PIX_FMT_NONE;
+            AVColorSpace m_swsColorspace = AVCOL_SPC_UNSPECIFIED;
+            AVColorRange m_swsColorRange = AVCOL_RANGE_UNSPECIFIED;
             bool m_initialized = false;
             bool m_drained = false;
+        };
+
+        std::atomic<uint64_t> g_hdFrameGeneration{1u};
+
+        std::filesystem::path findHdReplacementMovie(const std::filesystem::path &mviPath,
+                                                     const std::string &overrideDir)
+        {
+            if (mviPath.empty())
+                return {};
+
+            const std::filesystem::path stem = mviPath.stem();
+            std::filesystem::path relStem = stem;
+            // Extract path relative to "movie/" (case-insensitive) when present.
+            std::vector<std::string> parts;
+            for (const auto &comp : mviPath)
+                parts.push_back(comp.string());
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                if (toLowerAscii(parts[i]) == "movie" && i + 1u < parts.size())
+                {
+                    relStem.clear();
+                    for (size_t j = i + 1u; j < parts.size(); ++j)
+                        relStem /= parts[j];
+                    relStem.replace_extension();
+                    break;
+                }
+            }
+
+            std::vector<std::filesystem::path> roots;
+            if (!overrideDir.empty())
+                roots.emplace_back(overrideDir);
+            if (const char *envDir = std::getenv("DQ8_HD_MOVIES_DIR"); envDir && *envDir)
+                roots.emplace_back(envDir);
+            const std::filesystem::path cdRoot = getCdRootPath();
+            if (!cdRoot.empty())
+            {
+                roots.push_back(cdRoot / "mods" / "movies");
+                if (!cdRoot.parent_path().empty())
+                    roots.push_back(cdRoot.parent_path() / "mods" / "movies");
+            }
+            const std::filesystem::path elfDir = PS2Runtime::getIoPaths().elfDirectory;
+            if (!elfDir.empty())
+                roots.push_back(elfDir / "mods" / "movies");
+            std::error_code ec;
+            const std::filesystem::path cwd = std::filesystem::current_path(ec);
+            if (!ec && !cwd.empty())
+                roots.push_back(cwd / "mods" / "movies");
+
+            static constexpr const char *kExts[] = {".mp4", ".mkv", ".webm", ".mov", ".avi"};
+            for (const auto &root : roots)
+            {
+                std::error_code existEc;
+                if (!std::filesystem::is_directory(root, existEc) || existEc)
+                    continue;
+                for (const auto &candidateBase : {relStem, stem})
+                {
+                    for (const char *ext : kExts)
+                    {
+                        std::filesystem::path rel = candidateBase;
+                        rel += ext;
+                        std::filesystem::path resolved;
+                        if (resolveCaseInsensitivePath(root, rel, resolved))
+                            return resolved;
+                    }
+                }
+            }
+            return {};
+        }
+
+        class MpegHdReplacementDecoder
+        {
+        public:
+            MpegHdReplacementDecoder() = default;
+            ~MpegHdReplacementDecoder() { close(); }
+
+            MpegHdReplacementDecoder(const MpegHdReplacementDecoder &) = delete;
+            MpegHdReplacementDecoder &operator=(const MpegHdReplacementDecoder &) = delete;
+
+            bool open(const std::filesystem::path &path)
+            {
+                close();
+                if (path.empty())
+                    return false;
+
+                configureFfmpegLogLevel();
+                const std::string pathStr = path.string();
+                if (avformat_open_input(&m_fmtCtx, pathStr.c_str(), nullptr, nullptr) < 0)
+                {
+                    close();
+                    return false;
+                }
+                if (avformat_find_stream_info(m_fmtCtx, nullptr) < 0)
+                {
+                    close();
+                    return false;
+                }
+                const int streamIdx = av_find_best_stream(m_fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+                if (streamIdx < 0)
+                {
+                    close();
+                    return false;
+                }
+                m_streamIndex = streamIdx;
+                AVStream *stream = m_fmtCtx->streams[streamIdx];
+                const AVCodec *codec = avcodec_find_decoder(stream->codecpar->codec_id);
+                if (!codec)
+                {
+                    close();
+                    return false;
+                }
+                m_codecCtx = avcodec_alloc_context3(codec);
+                m_frame = av_frame_alloc();
+                m_packet = av_packet_alloc();
+                if (!m_codecCtx || !m_frame || !m_packet)
+                {
+                    close();
+                    return false;
+                }
+                if (avcodec_parameters_to_context(m_codecCtx, stream->codecpar) < 0)
+                {
+                    close();
+                    return false;
+                }
+                m_codecCtx->thread_count = 0; // auto multithreaded decode for 1080p/4K
+                if (avcodec_open2(m_codecCtx, codec, nullptr) < 0)
+                {
+                    close();
+                    return false;
+                }
+                m_timeBase = av_q2d(stream->time_base);
+                const double fps = av_q2d(av_guess_frame_rate(m_fmtCtx, stream, nullptr));
+                m_frameDuration = (fps > 1.0 && fps < 240.0) ? (1.0 / fps) : (1001.0 / 30000.0);
+                m_path = path;
+                std::cerr << "[MPEG:HD] opened replacement movie: " << pathStr
+                          << " (" << m_codecCtx->width << "x" << m_codecCtx->height << ")" << std::endl;
+                return true;
+            }
+
+            void close()
+            {
+                if (m_swsCtx)
+                {
+                    sws_freeContext(m_swsCtx);
+                    m_swsCtx = nullptr;
+                }
+                if (m_frame)
+                    av_frame_free(&m_frame);
+                if (m_packet)
+                    av_packet_free(&m_packet);
+                if (m_codecCtx)
+                    avcodec_free_context(&m_codecCtx);
+                if (m_fmtCtx)
+                    avformat_close_input(&m_fmtCtx);
+                m_streamIndex = -1;
+                m_swsWidth = 0;
+                m_swsHeight = 0;
+                m_swsFormat = AV_PIX_FMT_NONE;
+                m_swsColorspace = AVCOL_SPC_UNSPECIFIED;
+                m_swsColorRange = AVCOL_RANGE_UNSPECIFIED;
+                m_width = 0u;
+                m_height = 0u;
+                m_decodedCount = 0u;
+                m_lastFrameSec = -1.0;
+                m_generation = 0u;
+                m_eof = false;
+                m_hasFrame = false;
+                m_rgba.clear();
+                m_path.clear();
+            }
+
+            bool isOpen() const { return m_fmtCtx != nullptr && m_codecCtx != nullptr; }
+            const std::filesystem::path &path() const { return m_path; }
+
+            bool decodeForTarget(double targetSec, uint32_t frameIndex, MpegHdFrameView &outView)
+            {
+                if (!isOpen())
+                    return false;
+
+                while (!m_eof)
+                {
+                    if (m_hasFrame)
+                    {
+                        const bool timeOk = (m_lastFrameSec >= 0.0)
+                                                ? (m_lastFrameSec >= targetSec - 0.5 * m_frameDuration)
+                                                : (m_decodedCount > frameIndex);
+                        if (timeOk)
+                            break;
+                    }
+                    if (!decodeNextFrame())
+                        break;
+                }
+
+                if (!m_hasFrame || m_rgba.empty())
+                    return false;
+                outView.rgba = m_rgba.data();
+                outView.width = m_width;
+                outView.height = m_height;
+                outView.generation = m_generation;
+                return true;
+            }
+
+        private:
+            bool decodeNextFrame()
+            {
+                while (true)
+                {
+                    const int recv = avcodec_receive_frame(m_codecCtx, m_frame);
+                    if (recv == 0)
+                    {
+                        const bool ok = convertCurrentFrame();
+                        av_frame_unref(m_frame);
+                        return ok;
+                    }
+                    if (recv == AVERROR_EOF)
+                    {
+                        m_eof = true;
+                        return false;
+                    }
+                    if (recv != AVERROR(EAGAIN))
+                    {
+                        m_eof = true;
+                        return false;
+                    }
+
+                    bool sentPacket = false;
+                    while (!sentPacket)
+                    {
+                        const int rd = av_read_frame(m_fmtCtx, m_packet);
+                        if (rd < 0)
+                        {
+                            avcodec_send_packet(m_codecCtx, nullptr);
+                            sentPacket = true;
+                            break;
+                        }
+                        if (m_packet->stream_index == m_streamIndex)
+                        {
+                            avcodec_send_packet(m_codecCtx, m_packet);
+                            sentPacket = true;
+                        }
+                        av_packet_unref(m_packet);
+                    }
+                }
+            }
+
+            bool convertCurrentFrame()
+            {
+                const int width = m_frame->width;
+                const int height = m_frame->height;
+                const AVPixelFormat srcFormat = static_cast<AVPixelFormat>(m_frame->format);
+                if (width <= 0 || height <= 0 || srcFormat == AV_PIX_FMT_NONE)
+                    return false;
+
+                const AVColorSpace colorSpace = m_frame->colorspace;
+                const AVColorRange colorRange = m_frame->color_range;
+                if (!m_swsCtx ||
+                    m_swsWidth != width ||
+                    m_swsHeight != height ||
+                    m_swsFormat != srcFormat ||
+                    m_swsColorspace != colorSpace ||
+                    m_swsColorRange != colorRange)
+                {
+                    if (m_swsCtx)
+                        sws_freeContext(m_swsCtx);
+                    m_swsCtx = sws_getContext(
+                        width, height, srcFormat,
+                        width, height, AV_PIX_FMT_RGBA,
+                        SWS_BICUBIC | SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND,
+                        nullptr, nullptr, nullptr);
+                    if (!m_swsCtx)
+                        return false;
+                    const int swsCs =
+                        (colorSpace == AVCOL_SPC_BT709) ? SWS_CS_ITU709
+                        : (colorSpace == AVCOL_SPC_BT470BG) ? SWS_CS_ITU601
+                        : (height >= 720) ? SWS_CS_ITU709
+                        : SWS_CS_SMPTE170M;
+                    const int srcRange = (colorRange == AVCOL_RANGE_JPEG) ? 1 : 0;
+                    sws_setColorspaceDetails(m_swsCtx, sws_getCoefficients(swsCs), srcRange,
+                                             sws_getCoefficients(SWS_CS_DEFAULT), 1, 0, 1 << 16, 1 << 16);
+                    m_swsWidth = width;
+                    m_swsHeight = height;
+                    m_swsFormat = srcFormat;
+                    m_swsColorspace = colorSpace;
+                    m_swsColorRange = colorRange;
+                }
+
+                const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+                m_rgba.resize(pixelCount * 4u);
+                uint8_t *dstData[4] = {m_rgba.data(), nullptr, nullptr, nullptr};
+                int dstLinesize[4] = {width * 4, 0, 0, 0};
+                if (sws_scale(m_swsCtx, m_frame->data, m_frame->linesize, 0, height, dstData, dstLinesize) <= 0)
+                    return false;
+
+                // PS2 GS expects alpha = 0x80 for opaque movie frames.
+                for (size_t i = 0; i < pixelCount; ++i)
+                    m_rgba[i * 4u + 3u] = 0x80u;
+
+                m_width = static_cast<uint32_t>(width);
+                m_height = static_cast<uint32_t>(height);
+                m_lastFrameSec = (m_frame->best_effort_timestamp != AV_NOPTS_VALUE && m_timeBase > 0.0)
+                                     ? (static_cast<double>(m_frame->best_effort_timestamp) * m_timeBase)
+                                     : -1.0;
+                ++m_decodedCount;
+                m_generation = g_hdFrameGeneration.fetch_add(1u, std::memory_order_relaxed);
+                m_hasFrame = true;
+                return true;
+            }
+
+            AVFormatContext *m_fmtCtx = nullptr;
+            AVCodecContext *m_codecCtx = nullptr;
+            AVFrame *m_frame = nullptr;
+            AVPacket *m_packet = nullptr;
+            SwsContext *m_swsCtx = nullptr;
+            int m_streamIndex = -1;
+            int m_swsWidth = 0;
+            int m_swsHeight = 0;
+            AVPixelFormat m_swsFormat = AV_PIX_FMT_NONE;
+            AVColorSpace m_swsColorspace = AVCOL_SPC_UNSPECIFIED;
+            AVColorRange m_swsColorRange = AVCOL_RANGE_UNSPECIFIED;
+            double m_timeBase = 0.0;
+            double m_frameDuration = 1001.0 / 30000.0;
+            double m_lastFrameSec = -1.0;
+            uint32_t m_width = 0u;
+            uint32_t m_height = 0u;
+            uint32_t m_decodedCount = 0u;
+            uint64_t m_generation = 0u;
+            bool m_eof = false;
+            bool m_hasFrame = false;
+            std::vector<uint8_t> m_rgba;
+            std::filesystem::path m_path;
         };
 #else
         // TODO
@@ -510,6 +858,24 @@ namespace ps2_stubs
 
             void reset() {}
         };
+
+        class MpegHdReplacementDecoder
+        {
+        public:
+            bool open(const std::filesystem::path &) { return false; }
+            void close() {}
+            bool isOpen() const { return false; }
+            const std::filesystem::path &path() const { return m_empty; }
+            bool decodeForTarget(double, uint32_t, MpegHdFrameView &) { return false; }
+
+        private:
+            std::filesystem::path m_empty;
+        };
+
+        std::filesystem::path findHdReplacementMovie(const std::filesystem::path &, const std::string &)
+        {
+            return {};
+        }
 #endif
 
         struct MpegRegisteredCallback
@@ -581,6 +947,10 @@ namespace ps2_stubs
             size_t pendingEsBytes = 0u;
             size_t pendingEsPeakBytes = 0u;
             std::unique_ptr<MpegFfmpegDecoder> decoder;
+            std::shared_ptr<MpegHdReplacementDecoder> hdDecoder;
+            std::filesystem::path hdProbedPath;
+            bool hdProbeDone = false;
+            bool hdActive = false;
             uint8_t frameRateCode = 0u;
             uint8_t frameRateExtensionN = 0u;
             uint8_t frameRateExtensionD = 0u;
@@ -627,9 +997,16 @@ namespace ps2_stubs
             uint32_t isEndTraceCount = 0u;
             std::unordered_map<uint32_t, std::vector<MpegRegisteredCallback>> callbacksByMpeg;
             std::unordered_map<uint32_t, MpegPlaybackState> playbackByMpeg;
+            std::filesystem::path activeMoviePath;
+            std::string hdMoviesDir;
+            MpegHdFrameCallback hdFrameCallback = nullptr;
+            void *hdFrameUserData = nullptr;
         };
 
         std::mutex g_mpeg_stub_mutex;
+        std::mutex g_mpeg_hd_cb_mutex;
+        std::atomic<bool> g_hdMoviesEnabled{true};
+        std::atomic<uint64_t> g_hdMovieEpoch{1u};
         constexpr uint32_t kMpegPictureWaitType = 1u;
 
         // DQ8_SKIP_MOVIES=1 serves pictures without waiting for their
@@ -2024,10 +2401,119 @@ namespace ps2_stubs
         }
     }
 
-    void resetMpegStubState()
+    void setMpegHdFrameCallback(MpegHdFrameCallback callback, void *userData)
+    {
+        std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+        std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+        g_mpeg_stub_state.hdFrameCallback = callback;
+        g_mpeg_stub_state.hdFrameUserData = userData;
+    }
+
+    void setMpegHdMoviesEnabled(bool enabled)
+    {
+        g_hdMoviesEnabled.store(enabled, std::memory_order_release);
+        if (enabled)
+            return;
+        g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            cb = g_mpeg_stub_state.hdFrameCallback;
+            userData = g_mpeg_stub_state.hdFrameUserData;
+        }
+        if (cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            if (!g_hdMoviesEnabled.load(std::memory_order_acquire))
+                cb(nullptr, userData);
+        }
+    }
+
+    void setMpegHdMoviesDir(const std::string &dir)
     {
         std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
-        resetMpegStubStateUnlocked();
+        g_mpeg_stub_state.hdMoviesDir = dir;
+        for (auto &[mpegAddr, playback] : g_mpeg_stub_state.playbackByMpeg)
+        {
+            (void)mpegAddr;
+            playback.hdProbeDone = false;
+            playback.hdProbedPath.clear();
+        }
+    }
+
+    void notifyMpegMoviePath(const std::filesystem::path &path, bool forceRestart)
+    {
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
+        bool shouldClear = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            const bool changed = (path != g_mpeg_stub_state.activeMoviePath);
+            if (changed || forceRestart)
+            {
+                g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+                g_mpeg_stub_state.activeMoviePath = path;
+                for (auto &[mpegAddr, playback] : g_mpeg_stub_state.playbackByMpeg)
+                {
+                    (void)mpegAddr;
+                    if (changed || forceRestart)
+                    {
+                        playback.hdDecoder.reset();
+                        playback.hdProbeDone = false;
+                        playback.hdProbedPath.clear();
+                        if (playback.hdActive)
+                            shouldClear = true;
+                        playback.hdActive = false;
+                    }
+                }
+                cb = g_mpeg_stub_state.hdFrameCallback;
+                userData = g_mpeg_stub_state.hdFrameUserData;
+            }
+        }
+        if (shouldClear && cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            cb(nullptr, userData);
+        }
+    }
+
+    bool testDecodeHdMovieFile(const std::filesystem::path &path, uint32_t &outWidth, uint32_t &outHeight,
+                               uint8_t &outCenterAlpha)
+    {
+        outWidth = 0u;
+        outHeight = 0u;
+        outCenterAlpha = 0u;
+        MpegHdReplacementDecoder decoder;
+        if (!decoder.open(path))
+            return false;
+        MpegHdFrameView view{};
+        if (!decoder.decodeForTarget(0.0, 0u, view) || !view.rgba || view.width == 0u || view.height == 0u)
+            return false;
+        outWidth = view.width;
+        outHeight = view.height;
+        const size_t cx = view.width / 2u;
+        const size_t cy = view.height / 2u;
+        outCenterAlpha = view.rgba[(cy * size_t(view.width) + cx) * 4u + 3u];
+        return true;
+    }
+
+    void resetMpegStubState()
+    {
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            cb = g_mpeg_stub_state.hdFrameCallback;
+            userData = g_mpeg_stub_state.hdFrameUserData;
+            g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+            resetMpegStubStateUnlocked();
+        }
+        if (cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            cb(nullptr, userData);
+        }
     }
 
     void enqueueMpegDecodedFrameForTesting(uint32_t mpegAddr)
@@ -2046,30 +2532,44 @@ namespace ps2_stubs
         playback.decodedFrames.push_back(std::move(frame));
     }
 
-    void notifyMpegCdStreamStart(PS2Runtime *runtime)
+    void notifyMpegCdStreamStart(PS2Runtime *runtime, const std::filesystem::path &moviePath)
     {
         (void)runtime;
-        std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
-        ++g_mpeg_stub_state.cdStreamGeneration;
-        g_mpeg_stub_state.cdStreamBytesProduced = 0u;
-        g_mpeg_stub_state.cdStreamBytesDemuxed = 0u;
-        g_mpeg_stub_state.cdStreamEofPending = false;
-        g_mpeg_stub_state.currentCdStreamEofSeen = false;
-        g_mpeg_stub_state.feedEsTraceCount = 0u;
-        g_mpeg_stub_state.demuxPssTraceCount = 0u;
-        g_mpeg_stub_state.demuxRingTraceCount = 0u;
-        g_mpeg_stub_state.getPictureWaitTraceCount = 0u;
-        g_mpeg_stub_state.pictureTraceCount = 0u;
-        g_mpeg_stub_state.isEndTraceCount = 0u;
-
-        for (auto &[mpegAddr, playback] : g_mpeg_stub_state.playbackByMpeg)
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
         {
-            playback = makeFreshPlaybackStatePreservingConfig(playback);
+            std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+            g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+            ++g_mpeg_stub_state.cdStreamGeneration;
+            g_mpeg_stub_state.cdStreamBytesProduced = 0u;
+            g_mpeg_stub_state.cdStreamBytesDemuxed = 0u;
+            g_mpeg_stub_state.cdStreamEofPending = false;
+            g_mpeg_stub_state.currentCdStreamEofSeen = false;
+            g_mpeg_stub_state.feedEsTraceCount = 0u;
+            g_mpeg_stub_state.demuxPssTraceCount = 0u;
+            g_mpeg_stub_state.demuxRingTraceCount = 0u;
+            g_mpeg_stub_state.getPictureWaitTraceCount = 0u;
+            g_mpeg_stub_state.pictureTraceCount = 0u;
+            g_mpeg_stub_state.isEndTraceCount = 0u;
+            if (!moviePath.empty())
+                g_mpeg_stub_state.activeMoviePath = moviePath;
+            cb = g_mpeg_stub_state.hdFrameCallback;
+            userData = g_mpeg_stub_state.hdFrameUserData;
+
+            for (auto &[mpegAddr, playback] : g_mpeg_stub_state.playbackByMpeg)
+            {
+                playback = makeFreshPlaybackStatePreservingConfig(playback);
+            }
+            PS2_IF_AGRESSIVE_LOGS({
+                std::cerr << "[MPEG:CdStreamStart] generation=" << g_mpeg_stub_state.cdStreamGeneration
+                          << " reopened=" << g_mpeg_stub_state.playbackByMpeg.size() << std::endl;
+            });
         }
-        PS2_IF_AGRESSIVE_LOGS({
-            std::cerr << "[MPEG:CdStreamStart] generation=" << g_mpeg_stub_state.cdStreamGeneration
-                      << " reopened=" << g_mpeg_stub_state.playbackByMpeg.size() << std::endl;
-        });
+        if (cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            cb(nullptr, userData);
+        }
     }
 
     void notifyMpegCdStreamDataProduced(uint32_t byteCount, bool endOfStream)
@@ -2334,10 +2834,20 @@ namespace ps2_stubs
         (void)rdram;
 
         const uint32_t mpegAddr = getRegU32(ctx, 4);
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             g_mpeg_stub_state.callbacksByMpeg.erase(mpegAddr);
             g_mpeg_stub_state.playbackByMpeg.erase(mpegAddr);
+            g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+            cb = g_mpeg_stub_state.hdFrameCallback;
+            userData = g_mpeg_stub_state.hdFrameUserData;
+        }
+        if (cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            cb(nullptr, userData);
         }
         runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_WAIT_DELETE);
         setReturnU32(ctx, 0u);
@@ -2615,9 +3125,23 @@ namespace ps2_stubs
         bool haveFrame = false;
         bool movieEnded = false;
         MpegDecodedFrame frame;
+        bool hasHdFrame = false;
+        bool clearHdFrame = false;
+        bool needHdProbe = false;
+        std::filesystem::path hdProbeMoviePath;
+        std::string hdProbeDir;
+        uint64_t hdEpoch = 0u;
+        double hdTargetSec = 0.0;
+        uint32_t hdFrameIndex = 0u;
+        MpegHdFrameView hdFrameView{};
+        std::shared_ptr<MpegHdReplacementDecoder> hdKeepAlive;
+        MpegHdFrameCallback hdCb = nullptr;
+        void *hdUserData = nullptr;
         {
             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            hdCb = g_mpeg_stub_state.hdFrameCallback;
+            hdUserData = g_mpeg_stub_state.hdFrameUserData;
             {
             // The consumer drives decode: demux only buffers.
             decodePendingElementaryStream(playback);
@@ -2726,6 +3250,92 @@ namespace ps2_stubs
             movieEnded = !haveFrame && playback.decodedFrames.empty() && playback.pendingEs.empty() &&
                          (playback.sawSequenceEnd || playback.streamEnded ||
                           playback.decoderFailed || g_mpeg_stub_state.currentCdStreamEofSeen);
+
+            const bool hdEnabled = g_hdMoviesEnabled.load(std::memory_order_acquire);
+            if (!hdEnabled && playback.hdActive)
+            {
+                playback.hdDecoder.reset();
+                playback.hdProbeDone = false;
+                playback.hdProbedPath.clear();
+                playback.hdActive = false;
+                clearHdFrame = true;
+            }
+            if (haveFrame && hdEnabled && hdCb)
+            {
+                hdEpoch = g_hdMovieEpoch.load(std::memory_order_acquire);
+                hdTargetSec =
+                    (frame.pts90k >= 0 && playback.firstPresentedPts90k >= 0)
+                        ? (static_cast<double>(mpegPtsDelta90k(playback.firstPresentedPts90k, frame.pts90k)) / 90000.0)
+                        : (static_cast<double>(frameCount) * (1001.0 / 30000.0));
+                hdFrameIndex = frameCount;
+                const std::filesystem::path &moviePath = g_mpeg_stub_state.activeMoviePath;
+                if (!moviePath.empty() && (!playback.hdProbeDone || playback.hdProbedPath != moviePath))
+                {
+                    playback.hdProbedPath = moviePath;
+                    playback.hdProbeDone = true;
+                    playback.hdDecoder.reset();
+                    playback.hdActive = false;
+                    needHdProbe = true;
+                    hdProbeMoviePath = moviePath;
+                    hdProbeDir = g_mpeg_stub_state.hdMoviesDir;
+                }
+                else if (playback.hdDecoder && playback.hdDecoder->isOpen())
+                {
+                    hdKeepAlive = playback.hdDecoder;
+                }
+            }
+            else if (movieEnded && playback.hdActive)
+            {
+                playback.hdDecoder.reset();
+                playback.hdActive = false;
+                clearHdFrame = true;
+            }
+            }
+        }
+
+        // Open and decode HD replacement outside g_mpeg_stub_mutex so UI calls
+        // like setMpegHdMoviesEnabled(false) never stall on disk I/O or 4K decode.
+        if (needHdProbe && g_hdMoviesEnabled.load(std::memory_order_acquire) &&
+            g_hdMovieEpoch.load(std::memory_order_acquire) == hdEpoch)
+        {
+            const std::filesystem::path found = findHdReplacementMovie(hdProbeMoviePath, hdProbeDir);
+            if (!found.empty())
+            {
+                auto hd = std::make_shared<MpegHdReplacementDecoder>();
+                if (hd->open(found))
+                {
+                    std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                    if (g_hdMoviesEnabled.load(std::memory_order_acquire) &&
+                        g_hdMovieEpoch.load(std::memory_order_acquire) == hdEpoch)
+                    {
+                        MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+                        playback.hdDecoder = hd;
+                        playback.hdActive = true;
+                        hdKeepAlive = std::move(hd);
+                    }
+                }
+            }
+        }
+
+        if (hdKeepAlive && hdCb && g_hdMoviesEnabled.load(std::memory_order_acquire) &&
+            g_hdMovieEpoch.load(std::memory_order_acquire) == hdEpoch)
+        {
+            hasHdFrame = hdKeepAlive->decodeForTarget(hdTargetSec, hdFrameIndex, hdFrameView);
+        }
+
+        if (hdCb)
+        {
+            if (hasHdFrame)
+            {
+                std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+                if (g_hdMoviesEnabled.load(std::memory_order_acquire) &&
+                    g_hdMovieEpoch.load(std::memory_order_acquire) == hdEpoch)
+                    hdCb(&hdFrameView, hdUserData);
+            }
+            else if (clearHdFrame)
+            {
+                std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+                hdCb(nullptr, hdUserData);
             }
         }
 
@@ -2853,6 +3463,8 @@ namespace ps2_stubs
     {
         (void)runtime;
         const uint32_t param_1 = getRegU32(ctx, 4);
+        MpegHdFrameCallback cb = nullptr;
+        void *userData = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(param_1);
@@ -2869,6 +3481,14 @@ namespace ps2_stubs
                 resetState.cdStreamGeneration = playback.cdStreamGeneration;
             }
             playback = std::move(resetState);
+            g_hdMovieEpoch.fetch_add(1u, std::memory_order_release);
+            cb = g_mpeg_stub_state.hdFrameCallback;
+            userData = g_mpeg_stub_state.hdFrameUserData;
+        }
+        if (cb)
+        {
+            std::lock_guard<std::mutex> cbLock(g_mpeg_hd_cb_mutex);
+            cb(nullptr, userData);
         }
         uint8_t *base = getMemPtr(rdram, param_1);
         if (!base)

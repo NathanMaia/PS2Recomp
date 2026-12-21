@@ -15,6 +15,12 @@ namespace ps2_stubs
         // SCECdErABRT: the command was cut short by sceCdBreak.
         constexpr int32_t kCdErrAbort = 0x01;
 
+        bool isMviFilePath(const std::filesystem::path &path)
+        {
+            const std::string ext = toLowerAscii(path.extension().string());
+            return ext == ".mvi";
+        }
+
         // Host file reader for asynchronous reads. Empty means readHostRangeInto.
         CdHostReader g_cdHostReader;
 
@@ -363,6 +369,10 @@ namespace ps2_stubs
         }
 
         const uint32_t offset = plan.args.buf & PS2_RAM_MASK;
+        if (plan.bytes > 0 && isMviFilePath(plan.source.path))
+        {
+            notifyMpegMoviePath(plan.source.path, plan.source.offsetBytes == 0u);
+        }
         if (plan.bytes > 0 && async)
         {
             EeScheduler *sched = &runtime->eeScheduler();
@@ -1076,7 +1086,13 @@ namespace ps2_stubs
         g_cdStreamTiming.sectorsPerSecond = dvdStreamSectorsPerSecond(spindleControl);
         g_cdStReadTraceCount = 0u;
 
-        notifyMpegCdStreamStart(runtime);
+        CdFileEntry startEntry{};
+        std::filesystem::path moviePath;
+        if (findRegisteredCdFileForLbn(lbn, startEntry) && isMviFilePath(startEntry.hostPath))
+        {
+            moviePath = startEntry.hostPath;
+        }
+        notifyMpegCdStreamStart(runtime, moviePath);
 
         std::cerr << "[sceCdStStart] lbn=0x" << std::hex << g_cdStreamingLbn
                   << " endLbn=0x" << g_cdStreamingEndLbn << std::dec
