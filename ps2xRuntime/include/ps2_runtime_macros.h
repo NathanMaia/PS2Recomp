@@ -886,6 +886,20 @@ static inline int32_t ps2_fpu_cvt_w_s(float a)
     return static_cast<int32_t>(a);
 }
 
+// R5900 COP1 CVT.S.W also cuts off the digits a float has no room for, so that a
+// random number divided by its range stays below 1. A double holds every int32
+// exactly, and clearing its low 29 mantissa bits leaves the 24 bits of a float.
+static inline float ps2_cvt_s_w(int32_t value)
+{
+    const double exact = static_cast<double>(value);
+    uint64_t bits = 0;
+    std::memcpy(&bits, &exact, sizeof(bits));
+    bits &= ~uint64_t{0x1FFFFFFFu};
+    double truncated = 0.0;
+    std::memcpy(&truncated, &bits, sizeof(truncated));
+    return static_cast<float>(truncated);
+}
+
 // VU0 macro-mode flags. MAC: Z 0-3, S 4-7, U 8-11, O 12-15, with x=8, y=4, z=2, w=1 in each
 // nibble (same bits as the dest mask). STATUS: Z,S,U,O 0-3, I 4, D 5, sticky copies 6-11.
 static inline uint32_t ps2_vu0_current_flags(uint32_t mac)
@@ -1031,7 +1045,7 @@ static inline __m128i ps2_vu_ftoi(__m128 value)
 #define FPU_TRUNC_W_S(a) ps2_fpu_cvt_w_s((float)(a))
 #define FPU_CEIL_W_S(a) ((int32_t)ceilf((float)(a)))
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
-#define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+#define FPU_CVT_S_W(a) ps2_cvt_s_w((int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
 #define FPU_CVT_W_S(a) ps2_fpu_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))

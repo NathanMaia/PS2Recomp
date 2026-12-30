@@ -2207,6 +2207,37 @@ void register_ps2_vu_tests()
             }
         });
 
+        tc.Run("CVT_S_W_rounds_toward_zero", [](TestCase &t)
+        {
+            // volatile, so that the processor converts and not the compiler.
+            auto check = [&t](int32_t from, float to)
+            {
+                volatile int32_t value = from;
+                t.Equals(FPU_CVT_S_W(value), to, "CVT.S.W should cut off what a float has no room for");
+            };
+            check(0, 0.0f);
+            check(1, 1.0f);
+            check(-1, -1.0f);
+            check(16777216, 16777216.0f);
+            check(16777217, 16777216.0f);
+            check(16777219, 16777218.0f);
+            check(-16777219, -16777218.0f);
+            check(INT32_MAX, 2147483520.0f);
+            check(INT32_MIN, -2147483648.0f);
+        });
+
+        // The way games turn rand() into one of n: the last one must be n - 1.
+        tc.Run("Largest_random_number_stays_in_range", [](TestCase &t)
+        {
+            volatile int32_t largest = INT32_MAX;
+            const float unit = FPU_DIV_S(FPU_CVT_S_W(largest), 2147483648.0f);
+            t.IsTrue(unit < 1.0f, "rand() / 2^31 should stay below 1");
+            int wrong = 0;
+            for (int32_t n = 1; n <= 1000; ++n)
+                wrong += FPU_CVT_W_S(FPU_MUL_S(unit, FPU_CVT_S_W(n))) != n - 1;
+            t.Equals(wrong, 0, "the largest number should pick the last of n entries, for every n up to 1000");
+        });
+
         tc.Run("ClipAll_overflowing_x_saturates_and_culls", [](TestCase &t)
         {
             // Vertex (Inf, 0, 0, 1) with an identity matrix. Raw math gives tw = 0*Inf = NaN, so every comparison is
