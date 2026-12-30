@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include "ps2_sse41.h"
 #if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
 #include <immintrin.h>
 #endif
@@ -77,7 +78,7 @@ namespace
 
     inline void extend16x4(const uint8_t *src, bool zeroExtend, uint8_t *dst)
     {
-#if defined(__AVX2__) || defined(__SSE4_1__)
+#if defined(__AVX2__) || defined(PS2X_HAS_SSE41)
         const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
         const __m128i vec = zeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
         _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), vec);
@@ -95,7 +96,7 @@ namespace
 
     inline void extend8x4(const uint8_t *src, bool zeroExtend, uint8_t *dst)
     {
-#if defined(__AVX2__) || defined(__SSE4_1__)
+#if defined(__AVX2__) || defined(PS2X_HAS_SSE41)
         uint32_t raw4 = 0u;
         std::memcpy(&raw4, src, sizeof(raw4));
         const __m128i raw = _mm_cvtsi32_si128(static_cast<int>(raw4));

@@ -17,6 +17,8 @@
 #include <string>
 #include <utility>
 
+#include "ps2_sse41.h"
+
 // FMAC fast paths: NEON on AArch64, SSE2 on x86. So that all three can be tested
 // on an ARM machine, PS2X_VU_PROGRAM_SSE runs the SSE2 one there through
 // sse2neon, and PS2X_VU_PROGRAM_PORTABLE runs neither.
@@ -765,7 +767,7 @@ private:
 #if PS2_VU_PROGRAM_NEON
         if constexpr (Mask == 0xFu)
             return std::max(ready, vmaxvq_u32(vld1q_u32(lanes)));
-#elif PS2_VU_PROGRAM_SSE && (defined(__AVX2__) || defined(__SSE4_1__))
+#elif PS2_VU_PROGRAM_SSE && (defined(__AVX2__) || defined(PS2X_HAS_SSE41))
         if constexpr (Mask == 0xFu) {
             const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(lanes));
             const __m128i m1 = _mm_max_epu32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
@@ -796,7 +798,7 @@ private:
                               _mm_loadu_ps(reinterpret_cast<const float *>(value)));
                 return;
             }
-#if defined(__AVX__) || defined(__SSE4_1__)
+#if defined(__AVX__) || defined(PS2X_HAS_SSE41)
             else if constexpr (Mask != 0u)
             {
                 _mm_storeu_ps(reinterpret_cast<float *>(target),
@@ -827,7 +829,7 @@ private:
             _mm_storeu_si128(reinterpret_cast<__m128i *>(lanes), _mm_set1_epi32(static_cast<int32_t>(ready)));
             return;
         }
-#if defined(__AVX__) || defined(__SSE4_1__)
+#if defined(__AVX__) || defined(PS2X_HAS_SSE41)
         else if constexpr (Mask != 0u)
         {
             _mm_storeu_ps(reinterpret_cast<float *>(lanes),
@@ -1410,7 +1412,7 @@ PS2_VU_FORCE_INLINE uint32_t Frame::plainUpper(float *value)
         right = fast::normalizeOperands(right);
         constexpr bool max = code <= 0x13u || code == 0x1Du || code == 0x2Bu;
         const __m128 pick = max ? _mm_cmpgt_ps(left, right) : _mm_cmplt_ps(left, right);
-#if defined(__AVX__) || defined(__SSE4_1__)
+#if defined(__AVX__) || defined(PS2X_HAS_SSE41)
         _mm_storeu_ps(value, _mm_blendv_ps(right, left, pick));
 #else
         _mm_storeu_ps(value, _mm_or_ps(_mm_and_ps(pick, left), _mm_andnot_ps(pick, right)));
