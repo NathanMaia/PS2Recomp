@@ -16,6 +16,7 @@ option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" O
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
 option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
 option(PS2X_ENABLE_DEBUG_UI "Build the desktop runtime debug UI" ON)
+option(DQ8_VU_SATURATION_DIAG "Log VU/FPU Inf/NaN saturation events to stderr (capped at 64 lines)" OFF)
 
 if(PS2X_ENABLE_SCCACHE)
     find_program(PS2X_SCCACHE_PROGRAM sccache)
@@ -524,11 +525,14 @@ endif()
 # The VU engines and the compiled VU1 routines reproduce the arithmetic of the
 # hardware bit for bit. /fp:fast, which Release builds use for the rest of the
 # runtime, drops signed zeros from MAX/MINI and lets /arch:AVX2 fuse MADD into a
-# single rounding, so these sources keep the exact IEEE results.
+# single rounding, so these sources keep the exact IEEE results. The VU0 stubs in
+# Kernel/Stubs/VU.cpp are in the same group: their products and sums saturate
+# one operation at a time through ps2_fpu_*, which needs the same rounding.
 if(MSVC)
     set_source_files_properties(
         "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ps2_runtime.dir/Unity/unity_vu1_cxx.cxx"
         src/lib/vu/ps2_vu1_program.cpp
+        src/lib/Kernel/Stubs/VU.cpp
         ${PS2X_VU_PROGRAM_SOURCES}
         ${PS2X_VU_AOT_SOURCES}
         PROPERTIES COMPILE_OPTIONS "/fp:precise")
@@ -560,6 +564,12 @@ endif()
 if(PS2X_STRICT_RETURN_DIAGNOSTICS)
     target_compile_definitions(ps2_runtime PUBLIC
         PS2X_STRICT_RETURN_DIAGNOSTICS=1
+    )
+endif()
+
+if(DQ8_VU_SATURATION_DIAG)
+    target_compile_definitions(ps2_runtime PUBLIC
+        DQ8_VU_SATURATION_DIAG=1
     )
 endif()
 

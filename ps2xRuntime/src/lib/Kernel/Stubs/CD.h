@@ -91,4 +91,11 @@ namespace ps2_stubs
     // Tests only: replaces the host reader so a test can hold a read open
     // deterministically. An empty function restores the default reader.
     void setCdHostReaderForTests(CdHostReader reader);
+
+    // Called after each host file read made by sceCdRead, sceCdReadChain or
+    // sceCdStRead, with the bytes requested, the time the read took and whether
+    // the guest waited for it. Called on the reading thread: the drive worker
+    // for async reads, the EE thread otherwise. Pass nullptr to remove it.
+    using CdHostReadObserver = void (*)(size_t bytes, double milliseconds, bool blocking);
+    void setCdHostReadObserver(CdHostReadObserver observer);
 }

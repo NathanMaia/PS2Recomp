@@ -5,6 +5,9 @@
 #include "Syscalls/Helpers/State.h"
 #include "runtime/ee_scheduler.h"
 
+#include <atomic>
+#include <chrono>
+
 namespace ps2_stubs
 {
     namespace
@@ -23,6 +26,27 @@ namespace ps2_stubs
 
         // Host file reader for asynchronous reads. Empty means readHostRangeInto.
         CdHostReader g_cdHostReader;
+
+        // Diagnostics hook for host reads. Null unless a host sets one.
+        std::atomic<CdHostReadObserver> g_cdHostReadObserver{nullptr};
+
+        // Runs read() and, when an observer is set, reports how long it took.
+        // Without an observer the clock is not read.
+        template <typename Read>
+        auto observedHostRead(size_t bytes, bool blocking, Read &&read) -> decltype(read())
+        {
+            const CdHostReadObserver observer = g_cdHostReadObserver.load(std::memory_order_acquire);
+            if (observer == nullptr)
+            {
+                return read();
+            }
+
+            const auto start = std::chrono::steady_clock::now();
+            const auto result = read();
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+            observer(bytes, elapsed.count(), blocking);
+            return result;
+        }
 
         // One drive for the whole runtime, like the one real drive.
         CdDrive &cdDrive()
@@ -384,8 +408,11 @@ namespace ps2_stubs
             // Runs on the worker. It only writes the buffer it is given.
             CdDrive::Read read = [source, reader](uint8_t *dst, size_t byteCount) -> int32_t
             {
-                return reader ? reader(source.path, source.offsetBytes, dst, byteCount)
-                              : readHostRangeInto(source.path, source.offsetBytes, dst, byteCount);
+                return observedHostRead(byteCount, false, [&]
+                {
+                    return reader ? reader(source.path, source.offsetBytes, dst, byteCount)
+                                  : readHostRangeInto(source.path, source.offsetBytes, dst, byteCount);
+                });
             };
             CdDrive::Post post = [sched](std::function<void()> task)
             {
@@ -423,7 +450,11 @@ namespace ps2_stubs
         }
         else if (plan.bytes > 0)
         {
-            if (!readHostRange(plan.source.path, plan.source.offsetBytes, rdram + offset, plan.bytes))
+            const bool hostReadOk = observedHostRead(plan.bytes, true, [&]
+            {
+                return readHostRange(plan.source.path, plan.source.offsetBytes, rdram + offset, plan.bytes);
+            });
+            if (!hostReadOk)
             {
                 std::memset(rdram + offset, 0, plan.bytes);
                 logUnresolvedCdRead(ctx, a0, a1, a2);
@@ -636,7 +667,7 @@ namespace ps2_stubs
                 bytes = maxBytes;
             }
 
-            if (!readCdSectors(lbn, sectors, rdram + offset, bytes))
+            if (!observedHostRead(bytes, true, [&] { return readCdSectors(lbn, sectors, rdram + offset, bytes); }))
             {
                 ok = false;
                 break;
@@ -949,7 +980,7 @@ namespace ps2_stubs
 
                 const uint32_t readLbn = g_cdStreamingLbn;
                 const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
-                if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
+                if (!observedHostRead(readBytes, true, [&] { return readCdSectors(readLbn, sectors, rdram + offset, readBytes); }))
                 {
                     finishCdStRead(rdram, ctx, state, g_lastCdError);
                     return;
@@ -1142,6 +1173,11 @@ namespace ps2_stubs
     void setCdHostReaderForTests(CdHostReader reader)
     {
         g_cdHostReader = std::move(reader);
+    }
+
+    void setCdHostReadObserver(CdHostReadObserver observer)
+    {
+        g_cdHostReadObserver.store(observer, std::memory_order_release);
     }
 }
 

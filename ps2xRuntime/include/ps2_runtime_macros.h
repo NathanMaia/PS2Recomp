@@ -5,6 +5,10 @@
 #include <cstring>
 #include <cfloat>
 #include <bit>
+#if defined(DQ8_VU_SATURATION_DIAG)
+#include <atomic>
+#include <cstdio>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
 #elif defined(USE_SSE2NEON)
@@ -142,9 +146,122 @@ static inline uint32_t ps2_plzcw32(uint32_t x)
 #define PS2_PNOR(a, b) _mm_xor_si128(_mm_or_si128((__m128i)(a), (__m128i)(b)), _mm_set1_epi32(0xFFFFFFFF))
 
 // PS2 VU (Vector Unit) operations
-#define PS2_VADD(a, b) _mm_add_ps((__m128)(a), (__m128)(b))
-#define PS2_VSUB(a, b) _mm_sub_ps((__m128)(a), (__m128)(b))
-#define PS2_VMUL(a, b) _mm_mul_ps((__m128)(a), (__m128)(b))
+// The VU has no Inf or NaN: an exponent of 255 reads as +-FLT_MAX. PS2_VADD/VSUB/VMUL run the plain SSE
+// operation, and only a result with an exponent-255 lane takes the cold path, so normal results stay bit-identical.
+#if defined(_MSC_VER)
+#define PS2_COLD_NOINLINE __declspec(noinline)
+#else
+#define PS2_COLD_NOINLINE __attribute__((noinline))
+#endif
+
+// Bit i is set when lane i has exponent 255. Raw bits only: /fp:fast may fold isnan/isfinite.
+static inline int ps2_vu_exp255_lanes(__m128 value)
+{
+    const __m128i expMask = _mm_set1_epi32(0x7F800000);
+    const __m128i bits = _mm_castps_si128(value);
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(bits, expMask), expMask)));
+}
+
+// Lanes with exponent 255 become sign|0x7F7FFFFF (+-FLT_MAX). Other lanes pass through, denormals included.
+static inline __m128 ps2_vu_limit_exp255(__m128 value)
+{
+    const __m128i bits = _mm_castps_si128(value);
+    const __m128i expMask = _mm_set1_epi32(0x7F800000);
+    const __m128i isMax = _mm_cmpeq_epi32(_mm_and_si128(bits, expMask), expMask);
+    const __m128i maxValue = _mm_or_si128(_mm_and_si128(bits, _mm_set1_epi32(INT32_MIN)), _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_castsi128_ps(_mm_or_si128(_mm_andnot_si128(isMax, bits), _mm_and_si128(isMax, maxValue)));
+}
+
+#if defined(DQ8_VU_SATURATION_DIAG)
+#if defined(_MSC_VER)
+#define PS2_VU_RETURN_ADDRESS() _ReturnAddress()
+#else
+#define PS2_VU_RETURN_ADDRESS() __builtin_return_address(0)
+#endif
+
+// Lines logged to stderr so far. An inline variable, so the cap holds across translation units.
+inline std::atomic<uint32_t> ps2VuSaturationDiagLines{0};
+
+static inline void ps2_vu_saturation_diag(char op, __m128 a, __m128 b, __m128 result, const void *returnAddress)
+{
+    constexpr uint32_t kMaxLines = 64;
+    if (ps2VuSaturationDiagLines.fetch_add(1, std::memory_order_relaxed) >= kMaxLines)
+    {
+        return;
+    }
+    alignas(16) uint32_t av[4];
+    alignas(16) uint32_t bv[4];
+    alignas(16) uint32_t rv[4];
+    _mm_store_si128(reinterpret_cast<__m128i *>(av), _mm_castps_si128(a));
+    _mm_store_si128(reinterpret_cast<__m128i *>(bv), _mm_castps_si128(b));
+    _mm_store_si128(reinterpret_cast<__m128i *>(rv), _mm_castps_si128(result));
+    std::fprintf(stderr,
+                 "[DQ8_VU_SAT] op=%c a=%08X,%08X,%08X,%08X exp255=%X b=%08X,%08X,%08X,%08X exp255=%X r=%08X,%08X,%08X,%08X ret=%p\n",
+                 op, av[0], av[1], av[2], av[3], static_cast<unsigned>(ps2_vu_exp255_lanes(a)),
+                 bv[0], bv[1], bv[2], bv[3], static_cast<unsigned>(ps2_vu_exp255_lanes(b)),
+                 rv[0], rv[1], rv[2], rv[3], returnAddress);
+}
+#endif
+
+// Cold path, taken only when a result lane has exponent 255. The operands are limited first, so 0*Inf and
+// Inf-Inf give 0 and an Inf operand acts as +-FLT_MAX. The result is limited last. op: '+', '-' or '*'.
+static inline PS2_COLD_NOINLINE __m128 ps2_vu_plain_cold(char op, __m128 a, __m128 b)
+{
+    const __m128 lhs = ps2_vu_limit_exp255(a);
+    const __m128 rhs = ps2_vu_limit_exp255(b);
+    __m128 result;
+    if (op == '+')
+    {
+        result = _mm_add_ps(lhs, rhs);
+    }
+    else if (op == '-')
+    {
+        result = _mm_sub_ps(lhs, rhs);
+    }
+    else
+    {
+        result = _mm_mul_ps(lhs, rhs);
+    }
+    result = ps2_vu_limit_exp255(result);
+#if defined(DQ8_VU_SATURATION_DIAG)
+    ps2_vu_saturation_diag(op, a, b, result, PS2_VU_RETURN_ADDRESS());
+#endif
+    return result;
+}
+
+static inline __m128 ps2_vu_plain_add(__m128 a, __m128 b)
+{
+    const __m128 result = _mm_add_ps(a, b);
+    if (ps2_vu_exp255_lanes(result) != 0)
+    {
+        return ps2_vu_plain_cold('+', a, b);
+    }
+    return result;
+}
+
+static inline __m128 ps2_vu_plain_sub(__m128 a, __m128 b)
+{
+    const __m128 result = _mm_sub_ps(a, b);
+    if (ps2_vu_exp255_lanes(result) != 0)
+    {
+        return ps2_vu_plain_cold('-', a, b);
+    }
+    return result;
+}
+
+static inline __m128 ps2_vu_plain_mul(__m128 a, __m128 b)
+{
+    const __m128 result = _mm_mul_ps(a, b);
+    if (ps2_vu_exp255_lanes(result) != 0)
+    {
+        return ps2_vu_plain_cold('*', a, b);
+    }
+    return result;
+}
+
+#define PS2_VADD(a, b) ps2_vu_plain_add((__m128)(a), (__m128)(b))
+#define PS2_VSUB(a, b) ps2_vu_plain_sub((__m128)(a), (__m128)(b))
+#define PS2_VMUL(a, b) ps2_vu_plain_mul((__m128)(a), (__m128)(b))
 #define PS2_VDIV(a, b) _mm_div_ps((__m128)(a), (__m128)(b))
 #define PS2_VMULQ(a, q) _mm_mul_ps((__m128)(a), _mm_set1_ps(q))
 #define PS2_VBLEND(a, b, mask) PS2_BLENDV_PS((__m128)(a), (__m128)(b), (__m128)(mask))
@@ -617,6 +734,91 @@ static inline float ps2_fpu_sign_xor_max(float a, float b)
     return out;
 }
 
+// R5900 COP1 has no Inf/NaN: a value whose exponent is all ones (Inf or NaN under IEEE)
+// saturates to +-FLT_MAX with the same sign bit. The add/sub/mul helpers below use it on
+// their operands first, so 0*Inf and Inf-Inf give 0.
+// Bits are tested directly so Release /fp:fast builds cannot elide the check.
+static inline float ps2_fpu_saturate(float a)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &a, sizeof(bits));
+    if ((bits & 0x7F800000u) != 0x7F800000u)
+    {
+        return a;
+    }
+    const uint32_t outBits = (bits & 0x80000000u) | 0x7F7FFFFFu;
+    float out = 0.0f;
+    std::memcpy(&out, &outBits, sizeof(out));
+    return out;
+}
+
+// Bit test for Inf or NaN bits (exponent 255) on one float.
+static inline bool ps2_fpu_exp255(float a)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &a, sizeof(bits));
+    return (bits & 0x7F800000u) == 0x7F800000u;
+}
+
+// Rare paths of FPU_ADD_S/SUB_S/MUL_S (result exponent 255): the operands are limited to
+// +-FLT_MAX first, then the result is limited, so 0*Inf and Inf-Inf give 0.
+static inline PS2_COLD_NOINLINE float ps2_fpu_add_s_cold(float a, float b)
+{
+    const float result = ps2_fpu_saturate(ps2_fpu_saturate(a) + ps2_fpu_saturate(b));
+#if defined(DQ8_VU_SATURATION_DIAG)
+    ps2_vu_saturation_diag('a', _mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(result), PS2_VU_RETURN_ADDRESS());
+#endif
+    return result;
+}
+
+static inline PS2_COLD_NOINLINE float ps2_fpu_sub_s_cold(float a, float b)
+{
+    const float result = ps2_fpu_saturate(ps2_fpu_saturate(a) - ps2_fpu_saturate(b));
+#if defined(DQ8_VU_SATURATION_DIAG)
+    ps2_vu_saturation_diag('s', _mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(result), PS2_VU_RETURN_ADDRESS());
+#endif
+    return result;
+}
+
+static inline PS2_COLD_NOINLINE float ps2_fpu_mul_s_cold(float a, float b)
+{
+    const float result = ps2_fpu_saturate(ps2_fpu_saturate(a) * ps2_fpu_saturate(b));
+#if defined(DQ8_VU_SATURATION_DIAG)
+    ps2_vu_saturation_diag('m', _mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(result), PS2_VU_RETURN_ADDRESS());
+#endif
+    return result;
+}
+
+static inline float ps2_fpu_add_s(float a, float b)
+{
+    const float result = a + b;
+    if (ps2_fpu_exp255(result))
+    {
+        return ps2_fpu_add_s_cold(a, b);
+    }
+    return result;
+}
+
+static inline float ps2_fpu_sub_s(float a, float b)
+{
+    const float result = a - b;
+    if (ps2_fpu_exp255(result))
+    {
+        return ps2_fpu_sub_s_cold(a, b);
+    }
+    return result;
+}
+
+static inline float ps2_fpu_mul_s(float a, float b)
+{
+    const float result = a * b;
+    if (ps2_fpu_exp255(result))
+    {
+        return ps2_fpu_mul_s_cold(a, b);
+    }
+    return result;
+}
+
 static inline float ps2_fpu_sqrt_s(float a)
 {
     // R5900 COP1 SQRT.S computes sqrt(|ft|) and never produces Inf/NaN.
@@ -813,9 +1015,9 @@ static inline __m128i ps2_vu_ftoi(__m128 value)
 }
 
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
-#define FPU_ADD_S(a, b) ((float)(a) + (float)(b))
-#define FPU_SUB_S(a, b) ((float)(a) - (float)(b))
-#define FPU_MUL_S(a, b) ((float)(a) * (float)(b))
+#define FPU_ADD_S(a, b) ps2_fpu_add_s((float)(a), (float)(b))
+#define FPU_SUB_S(a, b) ps2_fpu_sub_s((float)(a), (float)(b))
+#define FPU_MUL_S(a, b) ps2_fpu_mul_s((float)(a), (float)(b))
 #define FPU_DIV_S(a, b) ps2_fpu_div_s((float)(a), (float)(b), nullptr)
 #define FPU_SQRT_S(a) ps2_fpu_sqrt_s((float)(a))
 #define FPU_ABS_S(a) fabsf((float)(a))

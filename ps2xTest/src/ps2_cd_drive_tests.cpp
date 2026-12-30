@@ -571,6 +571,52 @@ namespace
         ee.run();
         gCdProbe.timedOut = watchdog.finish();
     }
+
+    // Host read observer probe. Async reads report from the drive worker, so the
+    // records are guarded by a mutex.
+    struct HostReadRecord
+    {
+        size_t bytes = 0;
+        double milliseconds = -1.0;
+        bool blocking = false;
+    };
+
+    std::mutex gHostReadMutex;
+    std::vector<HostReadRecord> gHostReads;
+
+    void recordHostRead(size_t bytes, double milliseconds, bool blocking)
+    {
+        std::lock_guard<std::mutex> lock(gHostReadMutex);
+        gHostReads.push_back(HostReadRecord{bytes, milliseconds, blocking});
+    }
+
+    std::vector<HostReadRecord> takeHostReads()
+    {
+        std::lock_guard<std::mutex> lock(gHostReadMutex);
+        std::vector<HostReadRecord> reads;
+        reads.swap(gHostReads);
+        return reads;
+    }
+
+    // Installs recordHostRead for one test. Removes it on scope exit, so a
+    // failing test does not leave the observer set for the next one.
+    class HostReadObserverGuard
+    {
+    public:
+        HostReadObserverGuard()
+        {
+            takeHostReads();
+            ps2_stubs::setCdHostReadObserver(recordHostRead);
+        }
+
+        ~HostReadObserverGuard()
+        {
+            ps2_stubs::setCdHostReadObserver(nullptr);
+        }
+
+        HostReadObserverGuard(const HostReadObserverGuard &) = delete;
+        HostReadObserverGuard &operator=(const HostReadObserverGuard &) = delete;
+    };
 }
 
 void register_ps2_cd_drive_tests()
@@ -1097,6 +1143,57 @@ void register_ps2_cd_drive_tests()
             SET_GPR_U32(&ctx, 4, 0u);
             ps2_stubs::sceCdSync(rdram.data(), &ctx, &runtime);
             t.IsTrue(cdReturnS32(&ctx) == 0, "sceCdSync(0) reports idle, since no read is in flight");
+        });
+
+        tc.Run("host read observer reports the async read as non-blocking with its bytes", [](TestCase &t)
+        {
+            // Declared before the env, so it is removed after the env has quiesced the drive.
+            HostReadObserverGuard observer;
+            CdAsyncEnv env;
+            runCdWaiterScenario(env, false, 0);
+
+            t.IsFalse(gCdProbe.timedOut, "the scheduler run finished without the watchdog");
+            t.IsTrue(gCdProbe.resumeDestPattern, "the read still delivers its bytes with the observer set");
+            const std::vector<HostReadRecord> reads = takeHostReads();
+            t.IsTrue(reads.size() == 1, "one host read is reported; the refused second read never reaches the host");
+            if (reads.size() == 1)
+            {
+                t.IsTrue(reads[0].bytes == kCdSectorBytes, "the report carries the bytes the read asked for");
+                t.IsFalse(reads[0].blocking, "an async read is reported as non-blocking");
+                t.IsTrue(reads[0].milliseconds >= 0.0, "the report carries a non-negative duration");
+            }
+        });
+
+        tc.Run("host read observer reports a synchronous read as blocking when there is no runtime", [](TestCase &t)
+        {
+            HostReadObserverGuard observer;
+            CdTempDir dir;
+            const std::filesystem::path imagePath = dir.path / "disc.iso";
+            writeCdImage(imagePath);
+            PS2Runtime::IoPaths ioPaths;
+            ioPaths.elfDirectory = dir.path;
+            ioPaths.hostRoot = dir.path;
+            ioPaths.cdRoot = dir.path;
+            ioPaths.mcRoot = dir.path;
+            ioPaths.cdImage = imagePath;
+            PS2Runtime::setIoPaths(ioPaths);
+
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx{};
+            SET_GPR_U32(&ctx, 4, kCdSyncLbn);
+            SET_GPR_U32(&ctx, 5, kCdSectors);
+            SET_GPR_U32(&ctx, 6, kCdDst);
+            ps2_stubs::sceCdRead(rdram.data(), &ctx, nullptr);
+
+            t.IsTrue(cdReturnS32(&ctx) == 1, "sceCdRead succeeds without a runtime");
+            const std::vector<HostReadRecord> reads = takeHostReads();
+            t.IsTrue(reads.size() == 1, "one host read is reported");
+            if (reads.size() == 1)
+            {
+                t.IsTrue(reads[0].bytes == kCdSectorBytes, "the report carries the bytes the read asked for");
+                t.IsTrue(reads[0].blocking, "a synchronous read is reported as blocking");
+                t.IsTrue(reads[0].milliseconds >= 0.0, "the report carries a non-negative duration");
+            }
         });
     });
 }
