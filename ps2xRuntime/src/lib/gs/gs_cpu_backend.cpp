@@ -545,6 +545,7 @@ void GSCpuBackend::ResetUnlocked()
     m_transferState.direction = 3u;
     m_localToHostBuffer.clear();
     m_localToHostReadPos = 0u;
+    m_uploadCarry.clear();
 }
 
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
@@ -1368,11 +1369,34 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
     m_transferState.copiedPixels = 0u;
     m_transferState.direction = command.direction;
     m_transferState.localToHostPendingBytes = 0u;
+    m_uploadCarry.clear();
 
     if (command.direction == 2u)
         PerformLocalToLocalTransfer();
     else if (command.direction == 1u)
         PerformLocalToHostTransfer();
+}
+
+// Bytes per pixel of the packed host formats, whose pixels a payload can end
+// inside. Zero for every other PSM.
+static uint32_t uploadPackedPixelBytes(uint8_t psm)
+{
+    switch (psm)
+    {
+    case GS_PSM_CT32:
+    case GS_PSM_Z32:
+        return 4u;
+    case GS_PSM_CT24:
+    case GS_PSM_Z24:
+        return 3u;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S:
+    case GS_PSM_Z16:
+    case GS_PSM_Z16S:
+        return 2u;
+    default:
+        return 0u;
+    }
 }
 
 void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
@@ -1388,6 +1412,7 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const uint8_t dpsm = m_transfer.bitbltbuf.dpsm;
     const uint32_t rrw = m_transfer.trxreg.rrw;
     const uint32_t dsax = m_transfer.trxpos.dsax;
+    const uint32_t pixelBytes = uploadPackedPixelBytes(dpsm);
     uint32_t offset = 0u;
 
     auto advancePixel = [&](uint32_t count)
@@ -1407,49 +1432,62 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
     };
 
+    // Writes the packed pixel whose pixelBytes bytes start at p, then advances.
+    auto writePackedPixel = [&](const uint8_t *p)
+    {
+        uint32_t value = 0u;
+        if (pixelBytes == 4u)
+        {
+            std::memcpy(&value, p, sizeof(uint32_t));
+        }
+        else if (pixelBytes == 3u)
+        {
+            value = static_cast<uint32_t>(p[0]) |
+                    (static_cast<uint32_t>(p[1]) << 8u) |
+                    (static_cast<uint32_t>(p[2]) << 16u);
+        }
+        else
+        {
+            uint16_t half = 0u;
+            std::memcpy(&half, p, sizeof(uint16_t));
+            value = half;
+        }
+        WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
+        advancePixel(1u);
+    };
+
+    // A pixel the previous payload ended inside is completed from the start of
+    // this one, as GsTransferEngine carries it. Nothing is written before the
+    // whole pixel has arrived.
+    if (pixelBytes != 0u && !m_uploadCarry.empty())
+    {
+        const uint32_t held = static_cast<uint32_t>(m_uploadCarry.size());
+        const uint32_t take = std::min<uint32_t>(pixelBytes - held, sizeBytes);
+        m_uploadCarry.insert(m_uploadCarry.end(), data, data + take);
+        offset = take;
+        if (m_uploadCarry.size() < pixelBytes)
+            return;
+        writePackedPixel(m_uploadCarry.data());
+        m_uploadCarry.clear();
+    }
+
     while (offset < sizeBytes && m_transferState.direction == 0u)
     {
+        if (pixelBytes != 0u)
+        {
+            if (sizeBytes - offset < pixelBytes)
+            {
+                // The pixel goes on in the next payload: keep its head.
+                m_uploadCarry.assign(data + offset, data + sizeBytes);
+                return;
+            }
+            writePackedPixel(data + offset);
+            offset += pixelBytes;
+            continue;
+        }
+
         switch (dpsm)
         {
-        case GS_PSM_CT32:
-        case GS_PSM_Z32:
-        {
-            if (sizeBytes - offset < 4u)
-                return;
-            uint32_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 4u;
-            advancePixel(1u);
-            break;
-        }
-        case GS_PSM_CT24:
-        case GS_PSM_Z24:
-        {
-            if (sizeBytes - offset < 3u)
-                return;
-            const uint32_t value = static_cast<uint32_t>(data[offset]) |
-                                   (static_cast<uint32_t>(data[offset + 1u]) << 8u) |
-                                   (static_cast<uint32_t>(data[offset + 2u]) << 16u);
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 3u;
-            advancePixel(1u);
-            break;
-        }
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S:
-        {
-            if (sizeBytes - offset < 2u)
-                return;
-            uint16_t value = 0u;
-            std::memcpy(&value, data + offset, sizeof(value));
-            WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, value);
-            offset += 2u;
-            advancePixel(1u);
-            break;
-        }
         case GS_PSM_T8:
         case GS_PSM_T8H:
             WriteVramUnlocked(dpsm, dbp, dbw, m_transferState.x, m_transferState.y, data[offset++]);

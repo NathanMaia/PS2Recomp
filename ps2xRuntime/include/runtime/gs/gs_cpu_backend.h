@@ -73,4 +73,7 @@ private:
     GSTransferSnapshot m_transferState{};
     std::vector<uint8_t> m_localToHostBuffer;
     size_t m_localToHostReadPos = 0;
+    // Head of a packed pixel (CT32/Z32, CT24/Z24, CT16/Z16) that the last
+    // UploadImage payload ended inside. Cleared once the pixel is complete.
+    std::vector<uint8_t> m_uploadCarry;
 };
